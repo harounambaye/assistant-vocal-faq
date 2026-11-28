@@ -9,7 +9,9 @@ import pytest
 
 from faq_assistant import asr
 from faq_assistant.asr import WhisperASR, charger_modele, choisir_materiel
-from faq_assistant.config import SETTINGS
+from faq_assistant.config import MSG_NO_SPEECH, SETTINGS
+from faq_assistant.pipeline import Pipeline
+from faq_assistant.types import Match
 
 
 @pytest.fixture
@@ -88,3 +90,118 @@ def test_modele_injecte_sans_chargement_ni_detection_gpu(faux_moteur):
     reco = WhisperASR(model=faux)
     assert reco.model is faux and faux_moteur.chargements == []
     assert reco.device is None and reco.compute_type is None
+
+
+# ---- transcription ---------------------------------------------------------------
+
+def segment(texte, debut, fin, logprob=-0.2, sans_parole=0.1):
+    """mêmes champs que faster_whisper.transcribe.Segment."""
+    return SimpleNamespace(text=texte, start=debut, end=fin, avg_logprob=logprob, no_speech_prob=sans_parole)
+
+
+class FauxModele:
+    """imite WhisperModel.transcribe : un générateur de segments et des informations."""
+
+    def __init__(self, segments=(), duree_apres_vad=2.0):
+        self.segments, self.duree_apres_vad, self.appels = list(segments), duree_apres_vad, []
+
+    def transcribe(self, audio, **options):
+        self.appels.append((len(audio), options))
+        info = SimpleNamespace(language="fr", duration_after_vad=self.duree_apres_vad)
+        return (s for s in self.segments), info
+
+
+@pytest.fixture
+def faux_decodage(monkeypatch):
+    """remplace faster_whisper.decode_audio ; la durée de l'audio décodé se règle par test."""
+    etat = SimpleNamespace(duree_s=3.0, appels=[])
+
+    # même signature que faster_whisper.decode_audio
+    def decode_audio(input_file, sampling_rate=16000, split_stereo=False):
+        etat.appels.append((input_file, sampling_rate))
+        return [0.0] * int(etat.duree_s * sampling_rate)
+
+    faster_whisper = ModuleType("faster_whisper")
+    faster_whisper.decode_audio = decode_audio
+    monkeypatch.setitem(sys.modules, "faster_whisper", faster_whisper)
+    return etat
+
+
+def test_transcription_utilise_les_options_retenues(faux_decodage):
+    modele = FauxModele([segment(" Bonjour.", 0.0, 1.0)])
+    WhisperASR(model=modele).transcribe("note.ogg")
+    assert faux_decodage.appels == [("note.ogg", 16000)]
+    assert modele.appels[0][1] == {"language": "fr", "vad_filter": True, "beam_size": 5,
+                                   "condition_on_previous_text": False}
+
+
+def test_champs_du_transcript_remplis(faux_decodage):
+    modele = FauxModele([segment(" Mon compteur", 0.0, 1.2), segment(" sonne, que faire ?", 1.2, 2.5)],
+                        duree_apres_vad=2.4)
+    t = WhisperASR(model=modele).transcribe("note.ogg")
+    assert t.text == "Mon compteur sonne, que faire ?"
+    assert t.language == "fr" and t.duration_s == 2.4
+
+
+def test_moyennes_ponderees_par_la_duree_des_segments(faux_decodage):
+    modele = FauxModele([segment("a", 0.0, 1.0, logprob=-1.0, sans_parole=0.8),
+                         segment("b", 1.0, 4.0, logprob=-0.2, sans_parole=0.0)])
+    t = WhisperASR(model=modele).transcribe("note.ogg")
+    assert t.avg_logprob == pytest.approx(-0.4)     # (-1.0 * 1 + -0.2 * 3) / 4
+    assert t.no_speech_prob == pytest.approx(0.2)   # (0.8 * 1 + 0.0 * 3) / 4
+
+
+def test_durees_nulles_donnent_une_moyenne_simple(faux_decodage):
+    modele = FauxModele([segment("a", 1.0, 1.0, logprob=-1.0), segment("b", 2.0, 2.0, logprob=-0.5)])
+    assert WhisperASR(model=modele).transcribe("note.ogg").avg_logprob == pytest.approx(-0.75)
+
+
+def test_sans_segment_texte_vide_et_pas_de_parole(faux_decodage):
+    t = WhisperASR(model=FauxModele([], duree_apres_vad=0.0)).transcribe("silence.wav")
+    assert (t.text, t.no_speech_prob, t.duration_s) == ("", 1.0, 0.0)
+
+
+def test_segments_sans_texte_ignores(faux_decodage):
+    modele = FauxModele([segment("  ", 0.0, 0.5), segment(" Tapez 801.", 0.5, 1.5)])
+    assert WhisperASR(model=modele).transcribe("note.ogg").text == "Tapez 801."
+
+
+def test_audio_long_tronque_a_la_duree_maximale(faux_decodage):
+    faux_decodage.duree_s = SETTINGS.max_audio_s + 10
+    modele = FauxModele([segment(" ok", 0.0, 1.0)])
+    WhisperASR(model=modele).transcribe("long.ogg")
+    assert modele.appels[0][0] == int(SETTINGS.max_audio_s * 16000)
+
+
+def test_audio_court_transmis_en_entier(faux_decodage):
+    modele = FauxModele([segment(" ok", 0.0, 1.0)])
+    WhisperASR(model=modele).transcribe("court.ogg")
+    assert modele.appels[0][0] == 3 * 16000
+
+
+# ---- contrat avec le pipeline ----------------------------------------------------
+
+class _Recherche:
+    def search(self, query, k=3):
+        return Match("Q05", "Comment connaître le crédit ?", "Tapez 801.", 0.95)
+
+
+class _Synthese:
+    def synthesize_stream(self, text):
+        yield "phrase1.mp3"
+
+
+def repondre(modele):
+    pipeline = Pipeline(WhisperASR(model=modele), _Recherche(), _Synthese())
+    *_, (_, reponse) = list(pipeline.run_stream("note.ogg"))
+    return reponse
+
+
+def test_pipeline_repond_a_une_question_transcrite(faux_decodage):
+    r = repondre(FauxModele([segment(" Combien il me reste ?", 0.0, 1.5)], duree_apres_vad=1.5))
+    assert r.status == "ok" and r.transcript.text == "Combien il me reste ?"
+
+
+def test_pipeline_silence_donne_pas_entendu(faux_decodage):
+    r = repondre(FauxModele([], duree_apres_vad=0.0))
+    assert r.status == "no_speech" and r.text == MSG_NO_SPEECH

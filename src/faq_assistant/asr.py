@@ -2,21 +2,23 @@
 
 Contrat : WhisperASR().transcribe(audio_path) -> Transcript (voir types.ASR).
 
-Cahier des charges :
-1. faster-whisper, modèle chargé UNE fois (singleton), device="cuda" si dispo sinon CPU int8.
-2. vad_filter=True (Silero) : sans VAD, Whisper invente du texte sur le silence.
-3. language="fr" forcé (gain de latence), beam_size=1 à comparer avec 5.
-4. initial_prompt avec le vocabulaire métier pour aider sur les noms et le wolof :
-   « Senelec, Woyofal, compteur, clavier, kilowattheure, code 804, 801, Wave, Orange Money,
-     dafa, sama, naka, courant bi, ñaata ».
-5. Remplir avg_logprob, no_speech_prob, duration_s (après VAD) — le pipeline s'en sert.
-6. Audio > SETTINGS.max_audio_s : tronquer. Fichier vide / illisible : Transcript(text="").
-7. Benchmark à livrer (eval/bench_asr.py) : small, medium, large-v3-turbo -> temps + WER
-   sur 10 enregistrements de DEV.
+Choix retenus :
+1. faster-whisper avec le modèle de config.py (large-v3-turbo par défaut), chargé une seule
+   fois par configuration ; gpu avec le type configuré (float16), sinon cpu en int8.
+2. audio décodé en 16 khz mono par pyav, embarqué dans faster-whisper (notes whatsapp ogg,
+   téléphone 8 khz), puis tronqué à SETTINGS.max_audio_s.
+3. language="fr" forcé, vad_filter=True (silero : pas de texte inventé sur le silence),
+   beam_size=5, condition_on_previous_text=False (évite les répétitions en boucle).
+4. aucun prompt métier pour l'instant : le plan d'équipe en prévoit un ; il ne sera activé
+   que si le benchmark (eval/bench_asr.py) montre un gain sur le jeu de développement.
+5. Transcript : texte des segments, langue, durée après vad ; avg_logprob et no_speech_prob
+   sont des moyennes pondérées par la durée des segments. sans segment : texte vide et
+   no_speech_prob = 1.0.
 """
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from functools import cache
 from typing import Any
 
@@ -24,6 +26,14 @@ from .config import SETTINGS
 from .types import Transcript
 
 log = logging.getLogger(__name__)
+
+FREQUENCE_HZ = 16000  # fréquence attendue par whisper
+OPTIONS_TRANSCRIPTION: dict[str, Any] = {
+    "language": "fr",
+    "vad_filter": True,
+    "beam_size": 5,
+    "condition_on_previous_text": False,
+}
 
 
 def nombre_de_gpu() -> int:
@@ -50,6 +60,38 @@ def charger_modele(model_name: str, device: str, compute_type: str) -> Any:
     return WhisperModel(model_name, device=device, compute_type=compute_type)
 
 
+def decoder_audio(audio_path: str) -> Any:
+    """audio mono en 16 khz (tableau numpy float32), quel que soit le format d'origine."""
+    from faster_whisper import decode_audio  # import tardif : la ci n'installe pas faster-whisper
+
+    return decode_audio(audio_path, sampling_rate=FREQUENCE_HZ)
+
+
+def moyenne_ponderee(valeurs: list[float], poids: list[float]) -> float:
+    """moyenne pondérée ; moyenne simple si tous les poids sont nuls."""
+    total = sum(poids)
+    if total <= 0:
+        return sum(valeurs) / len(valeurs)
+    return sum(v * p for v, p in zip(valeurs, poids, strict=True)) / total
+
+
+def construire_transcript(segments: Iterable[Any], info: Any) -> Transcript:
+    """assemble les segments de faster-whisper selon le contrat Transcript."""
+    liste = list(segments)  # le décodage a lieu ici : segments est un générateur
+    duree = float(info.duration_after_vad)
+    if not liste:
+        return Transcript(text="", language=info.language, no_speech_prob=1.0, duration_s=duree)
+    poids = [max(s.end - s.start, 0.0) for s in liste]
+    textes = [s.text.strip() for s in liste]
+    return Transcript(
+        text=" ".join(t for t in textes if t),
+        language=info.language,
+        avg_logprob=moyenne_ponderee([s.avg_logprob for s in liste], poids),
+        no_speech_prob=moyenne_ponderee([s.no_speech_prob for s in liste], poids),
+        duration_s=duree,
+    )
+
+
 class WhisperASR:
     def __init__(self, model_name: str | None = None, model: Any | None = None):
         """model : faux modèle injecté par les tests ; sinon chargement selon config.py."""
@@ -62,4 +104,10 @@ class WhisperASR:
         self.model = model
 
     def transcribe(self, audio_path: str) -> Transcript:
-        raise NotImplementedError("Papa — feat/papa-asr")
+        audio = decoder_audio(audio_path)
+        limite = int(SETTINGS.max_audio_s * FREQUENCE_HZ)
+        if len(audio) > limite:
+            log.info("audio de %.1f s tronqué à %.0f s", len(audio) / FREQUENCE_HZ, SETTINGS.max_audio_s)
+            audio = audio[:limite]
+        segments, info = self.model.transcribe(audio, **OPTIONS_TRANSCRIPTION)
+        return construire_transcript(segments, info)
