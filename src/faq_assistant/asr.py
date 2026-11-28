@@ -9,8 +9,10 @@ Choix retenus :
    téléphone 8 khz), puis tronqué à SETTINGS.max_audio_s.
 3. language="fr" forcé, vad_filter=True (silero : pas de texte inventé sur le silence),
    beam_size=5, condition_on_previous_text=False (évite les répétitions en boucle).
-4. aucun prompt métier pour l'instant : le plan d'équipe en prévoit un ; il ne sera activé
-   que si le benchmark (eval/bench_asr.py) montre un gain sur le jeu de développement.
+4. prompt métier du plan d'équipe (Woyofal, 804, dafa...) transmis en initial_prompt :
+   vocabulaire tiré de la faq, wolof cité tel quel. faster-whisper n'en garde que les 223
+   derniers jetons et, avec condition_on_previous_text=False, ne l'applique qu'à la première
+   fenêtre de 30 s, soit tout l'audio après troncature. prompt=None le désactive (benchmark).
 5. Transcript : texte des segments, langue, durée après vad ; avg_logprob et no_speech_prob
    sont des moyennes pondérées par la durée des segments. sans segment : texte vide et
    no_speech_prob = 1.0.
@@ -34,6 +36,13 @@ OPTIONS_TRANSCRIPTION: dict[str, Any] = {
     "beam_size": 5,
     "condition_on_previous_text": False,
 }
+
+# chaque mot figure dans data/faq_senelec_woyofal.json ; le wolof reprend la faq et le plan mot pour mot
+PROMPT_METIER = (
+    "Senelec, compteur Woyofal : code 804 ou 801, clavier, crédit en kilowattheures, "
+    "coupure de courant, TVA, recharge par Wave ou Orange Money. "
+    "Sama compteur dafa bip, naka laay def ? Ñaata kilowatt moo ma des ?"
+)
 
 
 def nombre_de_gpu() -> int:
@@ -93,9 +102,12 @@ def construire_transcript(segments: Iterable[Any], info: Any) -> Transcript:
 
 
 class WhisperASR:
-    def __init__(self, model_name: str | None = None, model: Any | None = None):
-        """model : faux modèle injecté par les tests ; sinon chargement selon config.py."""
+    def __init__(self, model_name: str | None = None, model: Any | None = None,
+                 prompt: str | None = PROMPT_METIER):
+        """model : faux modèle injecté par les tests, sinon chargement selon config.py ;
+        prompt=None : transcription sans prompt métier."""
         self.model_name = model_name or SETTINGS.whisper_model
+        self.prompt = prompt
         self.device: str | None = None
         self.compute_type: str | None = None
         if model is None:
@@ -109,5 +121,5 @@ class WhisperASR:
         if len(audio) > limite:
             log.info("audio de %.1f s tronqué à %.0f s", len(audio) / FREQUENCE_HZ, SETTINGS.max_audio_s)
             audio = audio[:limite]
-        segments, info = self.model.transcribe(audio, **OPTIONS_TRANSCRIPTION)
+        segments, info = self.model.transcribe(audio, initial_prompt=self.prompt, **OPTIONS_TRANSCRIPTION)
         return construire_transcript(segments, info)

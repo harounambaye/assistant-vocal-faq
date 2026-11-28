@@ -1,14 +1,17 @@
 """Tests de l'ASR avec de faux modules : sans faster-whisper, sans GPU, sans audio."""
 from __future__ import annotations
 
+import json
+import re
 import sys
+import unicodedata
 from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from faq_assistant import asr
-from faq_assistant.asr import WhisperASR, charger_modele, choisir_materiel
+from faq_assistant.asr import PROMPT_METIER, WhisperASR, charger_modele, choisir_materiel
 from faq_assistant.config import MSG_NO_SPEECH, SETTINGS
 from faq_assistant.pipeline import Pipeline
 from faq_assistant.types import Match
@@ -127,12 +130,15 @@ def faux_decodage(monkeypatch):
     return etat
 
 
+# écrites en dur : un changement involontaire dans asr.py doit faire échouer les tests
+QUATRE_OPTIONS = {"language": "fr", "vad_filter": True, "beam_size": 5, "condition_on_previous_text": False}
+
+
 def test_transcription_utilise_les_options_retenues(faux_decodage):
     modele = FauxModele([segment(" Bonjour.", 0.0, 1.0)])
     WhisperASR(model=modele).transcribe("note.ogg")
     assert faux_decodage.appels == [("note.ogg", 16000)]
-    assert modele.appels[0][1] == {"language": "fr", "vad_filter": True, "beam_size": 5,
-                                   "condition_on_previous_text": False}
+    assert modele.appels[0][1] == {"initial_prompt": PROMPT_METIER, **QUATRE_OPTIONS}
 
 
 def test_champs_du_transcript_remplis(faux_decodage):
@@ -177,6 +183,60 @@ def test_audio_court_transmis_en_entier(faux_decodage):
     modele = FauxModele([segment(" ok", 0.0, 1.0)])
     WhisperASR(model=modele).transcribe("court.ogg")
     assert modele.appels[0][0] == 3 * 16000
+
+
+# ---- prompt métier ---------------------------------------------------------------
+
+@pytest.mark.parametrize("prompt", [None, "Tapez 801 sur le clavier."])
+def test_prompt_desactivable_ou_remplacable_sans_toucher_aux_options(faux_decodage, prompt):
+    modele = FauxModele([segment(" ok", 0.0, 1.0)])
+    WhisperASR(model=modele, prompt=prompt).transcribe("note.ogg")
+    assert modele.appels[0][1] == {"initial_prompt": prompt, **QUATRE_OPTIONS}
+
+
+def test_prompt_contient_les_exemples_du_plan():
+    for terme in ("Woyofal", "804", "dafa"):
+        assert terme in PROMPT_METIER
+
+
+def mots(texte):
+    """mots sans casse, sans accents (ñ devient n) et sans ponctuation."""
+    decompose = unicodedata.normalize("NFD", texte.casefold())
+    return set(re.findall(r"\w+", "".join(c for c in decompose if not unicodedata.combining(c))))
+
+
+def chaines(valeur):
+    """toutes les chaînes d'une structure json, clés exclues."""
+    if isinstance(valeur, str):
+        yield valeur
+    elif isinstance(valeur, dict):
+        for v in valeur.values():
+            yield from chaines(v)
+    elif isinstance(valeur, list):
+        for v in valeur:
+            yield from chaines(v)
+
+
+def test_aucun_mot_du_prompt_n_est_invente():
+    # fiches seulement (questions, réponses, exemples oraux), comme retrieval.py : sans note ni sources
+    fiches = json.loads(SETTINGS.faq_path.read_text(encoding="utf-8"))["faq"]
+    vocabulaire = set().union(*(mots(c) for c in chaines(fiches)))
+    assert mots(PROMPT_METIER) - vocabulaire == set()
+
+
+def test_mots_compares_sans_casse_accents_ni_ponctuation():
+    assert mots("Ñaata kilowatt, moo ma des ?") == mots("ñaata KILOWATT moo-ma dés") == {
+        "naata", "kilowatt", "moo", "ma", "des"}
+
+
+def test_prompt_concis():
+    # repère de relecture en caractères, distinct de la limite réelle de faster-whisper (223 jetons)
+    assert len(PROMPT_METIER) < 300
+
+
+def test_prompt_jamais_tronque_par_faster_whisper():
+    # faster-whisper encode " " + prompt et garde 223 jetons ; un jeton couvre au moins un octet
+    assert len(PROMPT_METIER.encode("utf-8")) <= 222
 
 
 # ---- contrat avec le pipeline ----------------------------------------------------
