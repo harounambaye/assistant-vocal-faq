@@ -1,11 +1,14 @@
-"""Tests du TTS avec un faux edge_tts : sans réseau, sans audio réel, sans edge-tts installé."""
+"""Tests du TTS avec de faux edge_tts, aiohttp et gtts : sans réseau, sans audio, sans paquet installé."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import sys
+import textwrap
 import threading
 import time
+import traceback
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -14,48 +17,166 @@ import pytest
 from faq_assistant import tts
 from faq_assistant.config import ROOT, SETTINGS
 from faq_assistant.pipeline import Pipeline
-from faq_assistant.tts import EdgeTTS, cle_de_cache, decouper_en_phrases
+from faq_assistant.tts import CapaciteTTSIndisponible, EdgeTTS, cle_de_cache, decouper_en_phrases
 from faq_assistant.types import Match, Transcript
 
 
 @pytest.fixture
 def faux_edge(monkeypatch):
-    """remplace edge_tts ; enregistre les appels ; délais, pannes et attentes réglables par phrase."""
-    etat = SimpleNamespace(appels=[], delais={}, pannes={}, panne_globale=None, attentes={}, signaux={})
+    """remplace edge_tts et aiohttp ; enregistre les appels ; délais, pannes et blocages par phrase."""
+    etat = SimpleNamespace(appels=[], delais={}, pannes={}, panne_globale=None, erreur_constructeur=None,
+                           attentes={}, signaux={}, fins={}, annulations={}, dns_bloque=None, pendant=None,
+                           vides=set())
+    exceptions = ModuleType("edge_tts.exceptions")
+    exceptions.EdgeTTSException = type("EdgeTTSException", (Exception,), {})
+    exceptions.NoAudioReceived = type("NoAudioReceived", (exceptions.EdgeTTSException,), {})
+    exceptions.WebSocketError = type("WebSocketError", (exceptions.EdgeTTSException,), {})
+    aiohttp = ModuleType("aiohttp")
+    aiohttp.ClientError = type("ClientError", (Exception,), {})
+    # comme aiohttp : ServerDisconnectedError n'est pas une OSError, ClientConnectorError en est une
+    aiohttp.ServerDisconnectedError = type("ServerDisconnectedError", (aiohttp.ClientError,), {})
+    aiohttp.ClientConnectorError = type("ClientConnectorError", (aiohttp.ClientError, OSError), {})
+    etat.erreurs = {"OSError": OSError, "ConnectionResetError": ConnectionResetError,
+                    "TimeoutError": TimeoutError,
+                    "ServerDisconnectedError": aiohttp.ServerDisconnectedError,
+                    "ClientConnectorError": aiohttp.ClientConnectorError,
+                    "NoAudioReceived": exceptions.NoAudioReceived,
+                    "WebSocketError": exceptions.WebSocketError}
 
     class Communicate:
         # mêmes paramètres et mêmes validations que edge_tts.Communicate (communicate.py, data_classes.py)
         def __init__(self, text, voice="en-US-EmmaMultilingualNeural", *, rate="+0%", volume="+0%",
                      pitch="+0Hz", boundary="SentenceBoundary", connector=None, proxy=None,
                      connect_timeout=10, receive_timeout=60):
-            if re.match(r"^[+-]\d+%$", rate) is None:
-                raise ValueError(f"Invalid rate '{rate}'.")
+            if etat.erreur_constructeur is not None:
+                raise etat.erreur_constructeur
+            for nom, valeur, motif in (("voice", voice, r"^[a-z]{2,}-[A-Z]{2,}-.+Neural$"),
+                                       ("rate", rate, r"^[+-]\d+%$")):
+                if re.match(motif, valeur) is None:
+                    raise ValueError(f"Invalid {nom} '{valeur}'.")
             if not isinstance(connect_timeout, int) or not isinstance(receive_timeout, int):
-                raise TypeError("connect_timeout et receive_timeout doivent être des entiers")
-            self.text = text
+                raise TypeError("connect_timeout must be int")
+            self.texte = text
             etat.appels.append(SimpleNamespace(texte=text, voix=voice, debit=rate,
                                                delais=(connect_timeout, receive_timeout)))
             if text in etat.signaux:
                 etat.signaux[text].set()
 
-        async def save(self, audio_fname, metadata_fname=None):
-            with open(audio_fname, "wb") as audio:  # comme edge-tts : écriture au fil de l'eau
-                audio.write(self.text.encode("utf-8"))
-                if self.text in etat.attentes:
-                    assert etat.attentes[self.text].wait(2), "la phrase suivante n'a pas démarré en parallèle"
-                await asyncio.sleep(etat.delais.get(self.text, 0))
-                panne = etat.pannes.get(self.text, etat.panne_globale)
+        async def stream(self):
+            texte, moitie = self.texte, len(self.texte) // 2
+            if texte in etat.vides:  # flux terminé sans aucun morceau audio ni erreur
+                yield {"type": "SentenceBoundary", "offset": 0, "duration": 0, "text": texte}
+                return
+            try:
+                yield {"type": "audio", "data": texte[:moitie].encode("utf-8")}
+                yield {"type": "SentenceBoundary", "offset": 0, "duration": 0, "text": texte}
+                if etat.pendant is not None:
+                    etat.pendant()
+                if texte in etat.attentes:
+                    assert etat.attentes[texte].wait(2), "l'autre phrase n'a pas avancé en parallèle"
+                if etat.dns_bloque is not None:  # comme aiohttp : getaddrinfo dans le pool de la boucle
+                    await asyncio.get_running_loop().run_in_executor(None, etat.dns_bloque.wait, 5)
+                await asyncio.sleep(etat.delais.get(texte, 0))
+                panne = etat.pannes.get(texte, etat.panne_globale)
                 if panne is not None:
                     raise panne
+                yield {"type": "audio", "data": texte[moitie:].encode("utf-8")}
+            except asyncio.CancelledError:
+                if texte in etat.annulations:
+                    etat.annulations[texte].set()
+                raise
+            if texte in etat.fins:
+                etat.fins[texte].set()
 
     module = ModuleType("edge_tts")
     module.Communicate = Communicate
+    module.exceptions = exceptions
     monkeypatch.setitem(sys.modules, "edge_tts", module)
+    monkeypatch.setitem(sys.modules, "aiohttp", aiohttp)
     return etat
+
+
+def parties_gtts(texte, tokenizer):
+    """découpage de gTTS._tokenize : texte entier sous 100 caractères, sinon jetons puis coupe aux espaces."""
+    if len(texte) <= 100:
+        return [texte]
+    jetons = tokenizer(texte) if tokenizer else re.split(r"(?<=[,.:;!?]) ", texte)  # défaut : chaque virgule
+    return [partie for jeton in jetons for partie in textwrap.wrap(jeton, 100)]
+
+
+@pytest.fixture
+def faux_gtts(monkeypatch):
+    """remplace gtts ; une requête http simulée par morceau, envoyée à la demande comme gTTS.stream."""
+    etat = SimpleNamespace(appels=[], requetes=[], pannes={}, panne_a={}, panne_globale=None, blocage=None,
+                           vides=set(), pendant=None)
+    etat.gTTSError = type("gTTSError", (Exception,), {})
+
+    class gTTS:
+        def __init__(self, text, tld="com", lang="en", slow=False, lang_check=True,
+                     pre_processor_funcs=None, tokenizer_func=None, timeout=None):
+            assert text, "No text to speak"
+            self.texte = text
+            self.parties = parties_gtts(text, tokenizer_func)
+            etat.appels.append(SimpleNamespace(texte=text, lang=lang, lang_check=lang_check, timeout=timeout,
+                                               tokenizer=tokenizer_func))
+
+        def stream(self):
+            texte = self.texte
+            for i, partie in enumerate(self.parties):
+                etat.requetes.append((texte, i))
+                if etat.pendant is not None:
+                    etat.pendant()
+                if etat.blocage is not None:
+                    etat.blocage.wait(5)
+                panne = etat.pannes.get(texte, etat.panne_globale)
+                if panne is not None and i == etat.panne_a.get(texte, 0):
+                    raise panne
+                if texte not in etat.vides:
+                    yield (f"[gtts] {partie}" if i == 0 else f" {partie}").encode("utf-8")
+
+    module = ModuleType("gtts")
+    module.gTTS = gTTS
+    module.gTTSError = etat.gTTSError
+    monkeypatch.setitem(sys.modules, "gtts", module)
+    return etat
+
+
+@pytest.fixture
+def horloge(monkeypatch):
+    """horloge simulée du disjoncteur : le temps n'avance que si le test le décide."""
+    temps = SimpleNamespace(t=1000.0)
+    monkeypatch.setattr(tts, "monotonic", lambda: temps.t)
+    return temps
+
+
+@pytest.fixture
+def sans_edge(monkeypatch):
+    monkeypatch.setitem(sys.modules, "edge_tts", None)
 
 
 def contenus(chemins):
     return [Path(c).read_text(encoding="utf-8") for c in chemins]
+
+
+def lu_par_gtts(phrase):
+    return f"[gtts] {phrase}"
+
+
+def cle_edge(phrase):
+    return cle_de_cache("edge", SETTINGS.tts_voice, SETTINGS.tts_rate, phrase)
+
+
+def cle_gtts(phrase):
+    return cle_de_cache("gtts", "fr", "", phrase)
+
+
+def fils_nouveaux(nom, avant):
+    return [fil for fil in threading.enumerate() if fil.name == nom and fil not in avant]
+
+
+LONGUE = "Le compteur " + "affiche le solde restant " * 10 + "jusqu'à la prochaine recharge."
+NUMERO_LONG = ("Appelez le service client au trente-trois, huit, zéro, zéro, zéro, zéro, un, deux, trois, "
+               "quatre, cinq, six, sept, huit, neuf, puis patientez.")
 
 
 # ---- découpage -------------------------------------------------------------------
@@ -98,13 +219,14 @@ def test_la_phrase_suivante_se_prepare_pendant_la_premiere(faux_edge, tmp_path):
 
 
 def test_arret_de_la_lecture_sans_attendre_les_phrases_restantes(faux_edge, tmp_path):
-    faux_edge.delais["Deux."] = 1.0
-    flux = EdgeTTS(cache_dir=tmp_path).synthesize_stream("Un. Deux. Trois.")
+    faux_edge.delais["Deux."] = faux_edge.delais["Trois."] = 1.0
+    flux = EdgeTTS(cache_dir=tmp_path).synthesize_stream("Un. Deux. Trois. Quatre.")
     debut = time.perf_counter()
     assert contenus([next(flux)]) == ["Un."]
     flux.close()
     assert time.perf_counter() - debut < 0.8
-    assert "Trois." not in [a.texte for a in faux_edge.appels]
+    time.sleep(0.1)
+    assert "Quatre." not in [a.texte for a in faux_edge.appels]  # lancée seulement après « deux », jamais lue
 
 
 def test_texte_vide_aucun_fichier_ni_appel(faux_edge, tmp_path):
@@ -146,17 +268,10 @@ def test_autre_voix_ou_autre_debit_autre_fichier(faux_edge, tmp_path):
 
 
 def test_fichier_de_cache_vide_regenere(faux_edge, tmp_path):
-    vide = tmp_path / f"{cle_de_cache('edge', SETTINGS.tts_voice, SETTINGS.tts_rate, 'Oui.')}.mp3"
+    vide = tmp_path / f"{cle_edge('Oui.')}.mp3"
     vide.write_bytes(b"")
     assert list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Oui.")) == [str(vide)]
     assert vide.read_text(encoding="utf-8") == "Oui." and len(faux_edge.appels) == 1
-
-
-def test_fichier_partiel_jamais_mis_en_cache(faux_edge, tmp_path):
-    faux_edge.pannes["Bonjour."] = ConnectionResetError("connexion coupée en pleine synthèse")
-    with pytest.raises(ConnectionResetError):
-        list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour."))
-    assert list(tmp_path.iterdir()) == []  # ni mp3 tronqué, ni fichier temporaire
 
 
 def test_dossier_de_cache_par_defaut_et_tts_cache_dir(monkeypatch, tmp_path):
@@ -166,31 +281,484 @@ def test_dossier_de_cache_par_defaut_et_tts_cache_dir(monkeypatch, tmp_path):
     assert EdgeTTS().cache_dir == tmp_path / "drive"
 
 
-# ---- edge tts : délais et erreurs ------------------------------------------------
+def test_panne_edge_en_pleine_synthese_aucun_fichier_edge(faux_edge, faux_gtts, tmp_path):
+    faux_edge.pannes["Bonjour."] = ConnectionResetError("connexion coupée en pleine synthèse")
+    assert contenus(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour.")) == [lu_par_gtts("Bonjour.")]
+    assert [p.name for p in tmp_path.iterdir()] == [f"{cle_gtts('Bonjour.')}.mp3"]  # ni edge, ni .part
 
-def test_delai_maximal_par_phrase(faux_edge, tmp_path, monkeypatch):
-    monkeypatch.setattr(tts, "DELAI_EDGE_S", 0.1)
-    faux_edge.delais["Bonjour."] = 5
-    debut = time.perf_counter()
-    with pytest.raises(asyncio.TimeoutError):
-        list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour."))
-    assert time.perf_counter() - debut < 2 and list(tmp_path.iterdir()) == []
 
+def test_panne_gtts_en_pleine_synthese_aucun_fichier(faux_gtts, sans_edge, tmp_path):
+    faux_gtts.pannes[LONGUE], faux_gtts.panne_a[LONGUE] = faux_gtts.gTTSError("coupure"), 1
+    with pytest.raises(faux_gtts.gTTSError):
+        list(EdgeTTS(cache_dir=tmp_path).synthesize_stream(LONGUE))
+    assert faux_gtts.requetes == [(LONGUE, 0), (LONGUE, 1)] and list(tmp_path.iterdir()) == []
+
+
+def test_audio_gtts_reutilise_tant_qu_edge_reste_en_panne(faux_edge, faux_gtts, tmp_path, horloge):
+    faux_edge.panne_globale = OSError("réseau coupé")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    premiers = list(moteur.synthesize_stream("Bonjour."))
+    assert list(moteur.synthesize_stream("Bonjour.")) == premiers
+    assert len(faux_gtts.appels) == 1 and len(faux_edge.appels) == 1
+
+
+def test_edge_prefere_au_cache_gtts_quand_il_revient(faux_edge, faux_gtts, tmp_path, horloge):
+    faux_edge.panne_globale = OSError("réseau coupé")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == [lu_par_gtts("Bonjour.")]
+    faux_edge.panne_globale = None
+    horloge.t += tts.PAUSE_EDGE_S
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == ["Bonjour."]
+
+
+# ---- classement des erreurs d'edge -----------------------------------------------
+
+@pytest.mark.parametrize("nom", ["OSError", "ConnectionResetError", "TimeoutError", "ServerDisconnectedError",
+                                 "ClientConnectorError", "NoAudioReceived", "WebSocketError"])
+def test_panne_edge_repli_gtts_et_disjoncteur(faux_edge, faux_gtts, tmp_path, horloge, nom):
+    faux_edge.panne_globale = faux_edge.erreurs[nom]("panne simulée")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == [lu_par_gtts("Bonjour.")]
+    assert contenus(moteur.synthesize_stream("Encore.")) == [lu_par_gtts("Encore.")]
+    assert [a.texte for a in faux_edge.appels] == ["Bonjour."]  # disjoncteur ouvert : edge non réessayé
+
+
+def test_edge_absent_repli_gtts(faux_gtts, sans_edge, tmp_path):
+    assert contenus(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour.")) == [lu_par_gtts("Bonjour.")]
+
+
+@pytest.mark.parametrize(("voix", "debit"), [("fr-FR-DeniseNeural", "5%"), ("Denise", "+5%")])
+def test_voix_ou_debit_invalide_repli_gtts_et_erreur_journalisee(faux_edge, faux_gtts, tmp_path, caplog,
+                                                                 voix, debit):
+    caplog.set_level(logging.ERROR, logger="faq_assistant.tts")
+    moteur = EdgeTTS(voice=voix, rate=debit, cache_dir=tmp_path)
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == [lu_par_gtts("Bonjour.")]
+    erreurs = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(erreurs) == 1 and "configuration edge invalide" in erreurs[0]
+    assert faux_edge.appels == []
+
+
+def test_typeerror_du_constructeur_remonte_sans_repli(faux_edge, faux_gtts, tmp_path):
+    faux_edge.erreur_constructeur = TypeError("connector must be aiohttp.BaseConnector")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    with pytest.raises(TypeError, match="connector"):
+        list(moteur.synthesize_stream("Bonjour."))
+    faux_edge.erreur_constructeur = None
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == ["Bonjour."]  # disjoncteur resté fermé
+    assert faux_gtts.appels == []
+
+
+@pytest.mark.parametrize("erreur", [ValueError("inattendue"), TypeError("inattendue"), KeyError("data")],
+                         ids=["ValueError", "TypeError", "KeyError"])
+def test_erreur_inattendue_pendant_la_synthese_remonte_sans_repli(faux_edge, faux_gtts, tmp_path, erreur):
+    faux_edge.pannes["Bonjour."] = erreur
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    with pytest.raises(type(erreur)):
+        list(moteur.synthesize_stream("Bonjour."))
+    del faux_edge.pannes["Bonjour."]
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == ["Bonjour."]  # disjoncteur resté fermé
+    assert faux_gtts.appels == []
+
+
+# ---- délais et fils de synthèse --------------------------------------------------
 
 def test_delais_entiers_transmis_a_edge_tts(faux_edge, tmp_path):
     list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour."))
     assert faux_edge.appels[0].delais == (4, 4)
 
 
-def test_erreur_de_configuration_remonte(faux_edge, tmp_path):
-    with pytest.raises(ValueError, match="Invalid rate"):
-        list(EdgeTTS(rate="5%", cache_dir=tmp_path).synthesize_stream("Bonjour."))
+def test_edge_lent_repli_gtts_dans_le_delai_et_reseau_coupe(faux_edge, faux_gtts, tmp_path, monkeypatch):
+    monkeypatch.setattr(tts, "DELAI_EDGE_S", 0.2)
+    faux_edge.delais["Bonjour."] = 5
+    annulee = faux_edge.annulations["Bonjour."] = threading.Event()
+    debut = time.perf_counter()
+    assert contenus(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour.")) == [lu_par_gtts("Bonjour.")]
+    assert time.perf_counter() - debut < 1.5
+    assert annulee.wait(2)  # wait_for a coupé le flux : le fil ne traîne pas 5 s
+
+
+def test_dns_bloque_le_pipeline_n_attend_pas_le_fil_edge(faux_edge, faux_gtts, tmp_path, monkeypatch):
+    monkeypatch.setattr(tts, "DELAI_EDGE_S", 0.2)
+    dns = faux_edge.dns_bloque = threading.Event()  # résolution qui ne répond pas avant la fin du test
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    avant, bloques = set(threading.enumerate()), []
+    try:
+        debut = time.perf_counter()
+        flux = lancer_pipeline(moteur)
+        duree = time.perf_counter() - debut
+        bloques = fils_nouveaux("tts-edge", avant)
+        assert duree < 1.5 and bloques and all(f.is_alive() for f in bloques)  # fils edge encore bloqués
+        assert contenus(c for c, _ in flux if c is not None) == [lu_par_gtts(PHRASE_1), lu_par_gtts(PHRASE_2)]
+        assert flux[-1][1].status == "ok" and flux[-1][1].text == REPONSE
+    finally:
+        dns.set()
+    for fil in bloques:
+        fil.join(5)
+    assert not any(f.is_alive() for f in bloques)
+    # fils terminés : aucun mp3 edge ni .part écrit après coup, et toutes les places sont rendues
+    attendus = sorted(f"{cle_gtts(p)}.mp3" for p in (PHRASE_1, PHRASE_2))
+    assert sorted(p.name for p in tmp_path.iterdir()) == attendus
+    assert all(moteur._places.acquire(blocking=False) for _ in range(tts.MAX_FILS_SYNTHESE))
+
+
+def test_fil_gtts_abandonne_n_ecrit_jamais_dans_le_cache(faux_gtts, sans_edge, tmp_path, monkeypatch):
+    monkeypatch.setattr(tts, "DELAI_GTTS_S", 0.2)
+    bloque = faux_gtts.blocage = threading.Event()  # la requête n'aboutit qu'après l'abandon
+    avant, abandonnes = set(threading.enumerate()), []
+    try:
+        debut = time.perf_counter()
+        with pytest.raises(TimeoutError, match="pas de réponse"):
+            list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour."))
+        assert time.perf_counter() - debut < 1.5
+        abandonnes = fils_nouveaux("tts-gtts", avant)
+    finally:
+        bloque.set()
+    for fil in abandonnes:
+        fil.join(2)
+    assert len(abandonnes) == 1 and not abandonnes[0].is_alive()
+    assert list(tmp_path.iterdir()) == []  # ni mp3 ni .part, même une fois la requête aboutie
+
+
+def test_aucune_requete_gtts_apres_l_abandon(faux_gtts, sans_edge, tmp_path, monkeypatch):
+    assert len(parties_gtts(LONGUE, lambda texte: [texte])) == 3
+    monkeypatch.setattr(tts, "DELAI_GTTS_S", 0.2)
+    bloque = faux_gtts.blocage = threading.Event()
+    avant, abandonnes = set(threading.enumerate()), []
+    try:
+        with pytest.raises(TimeoutError):
+            list(EdgeTTS(cache_dir=tmp_path).synthesize_stream(LONGUE))
+        abandonnes = fils_nouveaux("tts-gtts", avant)
+    finally:
+        bloque.set()
+    for fil in abandonnes:
+        fil.join(2)
+    assert faux_gtts.requetes == [(LONGUE, 0)]  # trois morceaux prévus, une seule requête envoyée
+
+
+def test_plafond_de_fils_et_places_rendues_a_leur_fin_reelle(faux_gtts, sans_edge, tmp_path, monkeypatch):
+    monkeypatch.setattr(tts, "DELAI_GTTS_S", 0.1)
+    monkeypatch.setattr(tts, "MAX_FILS_SYNTHESE", 2)
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    bloque = faux_gtts.blocage = threading.Event()
+    avant, abandonnes = set(threading.enumerate()), []
+    try:
+        for texte in ("Un.", "Deux."):
+            with pytest.raises(TimeoutError, match="pas de réponse"):
+                list(moteur.synthesize_stream(texte))
+        abandonnes = fils_nouveaux("tts-gtts", avant)
+        with pytest.raises(CapaciteTTSIndisponible, match="encore en cours"):  # échec immédiat, sans fil
+            list(moteur.synthesize_stream("Trois."))
+        assert [texte for texte, _ in faux_gtts.requetes] == ["Un.", "Deux."]
+        assert len(abandonnes) == 2 and all(f.is_alive() for f in abandonnes)
+    finally:
+        bloque.set()
+    for fil in abandonnes:
+        fil.join(2)
+    assert contenus(moteur.synthesize_stream("Quatre.")) == [lu_par_gtts("Quatre.")]  # places rendues
+
+
+class ArretBrutal(BaseException):
+    """hors Exception, comme SystemExit ou asyncio.CancelledError."""
+
+
+def cadres(erreur):
+    return [cadre.name for cadre in traceback.extract_tb(erreur.__traceback__)]
+
+
+@pytest.mark.parametrize("erreur", [ArretBrutal("arrêt"), SystemExit(3), asyncio.CancelledError()],
+                         ids=["BaseException", "SystemExit", "CancelledError"])
+def test_base_exception_du_fil_jamais_masquee_et_place_rendue(tmp_path, erreur):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+
+    def synthese(abandon):
+        raise erreur
+
+    with pytest.raises(tts.SyntheseInterrompue, match=type(erreur).__name__) as interruption:
+        moteur._dans_un_fil(synthese, 1.0, "essai")
+    assert interruption.value.__cause__ is erreur  # l'exception d'origine, pas une IndexError
+    assert "synthese" in cadres(erreur)  # avec sa trace dans le fil de synthèse
+    assert all(moteur._places.acquire(blocking=False) for _ in range(tts.MAX_FILS_SYNTHESE))  # place rendue
+
+
+def test_exception_du_fil_relancee_telle_quelle_avec_sa_trace(tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    erreur = KeyError("data")
+
+    def synthese(abandon):
+        raise erreur
+
+    with pytest.raises(KeyError) as relancee:
+        moteur._dans_un_fil(synthese, 1.0, "essai")
+    assert relancee.value is erreur and "synthese" in cadres(relancee.value)
+    assert all(moteur._places.acquire(blocking=False) for _ in range(tts.MAX_FILS_SYNTHESE))
+
+
+def test_annulation_dans_le_fil_edge_texte_seul_sans_masquer_la_cause(faux_edge, faux_gtts, tmp_path, caplog):
+    (tmp_path / f"{cle_edge(PHRASE_2)}.mp3").write_bytes(PHRASE_2.encode("utf-8"))  # seule la 1re va à edge
+    faux_edge.pannes[PHRASE_1] = asyncio.CancelledError()
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    flux = lancer_pipeline(moteur)
+    assert all(chemin is None for chemin, _ in flux)  # texte seul, la réponse n'échoue pas
+    assert flux[-1][1].status == "ok" and flux[-1][1].text == REPONSE
+    journalisees = [r.exc_info[1] for r in caplog.records if r.exc_info]
+    assert len(journalisees) == 1 and isinstance(journalisees[0], tts.SyntheseInterrompue)
+    assert isinstance(journalisees[0].__cause__, asyncio.CancelledError)  # cause visible dans le journal
+    assert faux_gtts.appels == [] and moteur._edge_autorise()  # erreur inattendue : ni repli, ni disjoncteur
+    assert all(moteur._places.acquire(blocking=False) for _ in range(tts.MAX_FILS_SYNTHESE))
+
+
+def test_parametres_gtts(faux_gtts, sans_edge, tmp_path):
+    list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour."))
+    appel = faux_gtts.appels[0]
+    assert (appel.lang, appel.lang_check, appel.timeout) == ("fr", False, 4.0)
+    assert appel.tokenizer("un, deux, trois") == ["un, deux, trois"]
+
+
+def test_gtts_coupe_aux_espaces_et_non_a_chaque_virgule(faux_gtts, sans_edge, tmp_path):
+    assert len(parties_gtts(NUMERO_LONG, None)) > 10  # découpage par défaut de gtts : un morceau par virgule
+    assert contenus(EdgeTTS(cache_dir=tmp_path).synthesize_stream(NUMERO_LONG)) == [lu_par_gtts(NUMERO_LONG)]
+    assert len(faux_gtts.requetes) == 2
+
+
+def test_audio_gtts_vide_refuse(faux_gtts, sans_edge, tmp_path):
+    faux_gtts.vides.add("Bonjour.")
+    with pytest.raises(RuntimeError, match="aucun audio"):
+        list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour."))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_deux_moteurs_en_panne_l_erreur_remonte_sans_fichier(faux_edge, faux_gtts, tmp_path):
+    faux_edge.panne_globale = OSError("réseau coupé")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("Failed to connect")
+    with pytest.raises(faux_gtts.gTTSError):
+        list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour."))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_audio_edge_vide_jamais_mis_en_cache_repli_gtts(faux_edge, faux_gtts, tmp_path, horloge):
+    faux_edge.vides.add("Bonjour.")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == [lu_par_gtts("Bonjour.")]
+    assert [p.name for p in tmp_path.iterdir()] == [f"{cle_gtts('Bonjour.')}.mp3"]  # aucun mp3 edge vide
+    assert not moteur._edge_autorise()  # traité comme NoAudioReceived : panne du service
+
+
+def test_audio_edge_vide_et_gtts_en_panne_aucun_fichier(faux_edge, faux_gtts, tmp_path):
+    faux_edge.vides.add("Bonjour.")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("Failed to connect")
+    with pytest.raises(faux_gtts.gTTSError):
+        list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour."))
+    assert list(tmp_path.iterdir()) == []
+
+
+# ---- saturation de nos places : jamais une panne d'edge --------------------------
+
+def occuper_toutes_les_places(moteur):
+    assert all(moteur._places.acquire(blocking=False) for _ in range(tts.MAX_FILS_SYNTHESE))
+
+
+def test_saturation_texte_seul_sans_ouvrir_le_disjoncteur(faux_edge, faux_gtts, tmp_path, horloge, caplog):
+    caplog.set_level(logging.WARNING, logger="faq_assistant.tts")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    occuper_toutes_les_places(moteur)
+    with pytest.raises(CapaciteTTSIndisponible):
+        list(moteur.synthesize_stream("Bonjour."))
+    assert moteur._edge_autorise()  # disjoncteur resté fermé
+    assert not any("edge indisponible" in r.getMessage() for r in caplog.records)
+    assert faux_gtts.requetes == [] and list(tmp_path.iterdir()) == []
+    for _ in range(tts.MAX_FILS_SYNTHESE):
+        moteur._places.release()
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == ["Bonjour."]  # edge aussitôt réessayé
+
+
+def test_saturation_audio_gtts_en_cache_servi_sans_ouvrir_le_disjoncteur(faux_edge, faux_gtts, tmp_path,
+                                                                         horloge):
+    (tmp_path / f"{cle_gtts('Bonjour.')}.mp3").write_bytes(lu_par_gtts("Bonjour.").encode("utf-8"))
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    occuper_toutes_les_places(moteur)
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == [lu_par_gtts("Bonjour.")]  # repli sûr
+    assert moteur._edge_autorise() and faux_gtts.appels == []
+
+
+def test_saturation_le_pipeline_affiche_le_texte_seul(faux_edge, faux_gtts, tmp_path, horloge):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    occuper_toutes_les_places(moteur)
+    flux = lancer_pipeline(moteur)
+    assert all(chemin is None for chemin, _ in flux)
+    assert flux[-1][1].status == "ok" and flux[-1][1].text == REPONSE
+    assert moteur._edge_autorise()
+
+
+def test_reponses_simultanees_saturees_le_disjoncteur_reste_ferme(faux_edge, faux_gtts, tmp_path, horloge,
+                                                                  monkeypatch):
+    monkeypatch.setattr(tts, "MAX_FILS_SYNTHESE", 2)
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    libere = faux_edge.attentes["Un."] = faux_edge.attentes["Deux."] = threading.Event()
+    demarrees, places_prises = [], threading.Event()
+
+    def pendant():  # appelé dans le flux edge, donc une fois la place prise
+        demarrees.append(1)
+        if len(demarrees) == 2:
+            places_prises.set()
+
+    faux_edge.pendant = pendant
+    resultats = {}
+
+    def repondre(texte):
+        resultats[texte] = contenus(moteur.synthesize_stream(texte))
+
+    fils = [threading.Thread(target=repondre, args=(texte,)) for texte in ("Un.", "Deux.")]
+    try:
+        for fil in fils:
+            fil.start()
+        assert places_prises.wait(2)  # deux synthèses edge saines occupent les deux places
+        with pytest.raises(CapaciteTTSIndisponible):
+            list(moteur.synthesize_stream("Trois."))
+        assert moteur._edge_autorise()  # saturation : disjoncteur jamais ouvert
+    finally:
+        libere.set()
+    for fil in fils:
+        fil.join(5)
+    assert resultats == {"Un.": ["Un."], "Deux.": ["Deux."]}
+    assert contenus(moteur.synthesize_stream("Trois.")) == ["Trois."]
+
+
+# ---- disjoncteur : verrou et accès concurrents -----------------------------------
+
+def test_le_disjoncteur_passe_par_le_verrou(tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    for operation in (moteur._edge_autorise, moteur._couper_edge):
+        with moteur._verrou_disjoncteur:
+            fil = threading.Thread(target=operation)
+            fil.start()
+            fil.join(0.2)
+            assert fil.is_alive()  # bloqué tant que le verrou est tenu
+        fil.join(2)
+        assert not fil.is_alive()
+
+
+def test_ouvertures_concurrentes_une_seule_ouverture(tmp_path, horloge):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    depart, ouvertures = threading.Barrier(16), []
+
+    def ouvrir():
+        depart.wait()
+        ouvertures.append(moteur._couper_edge())
+
+    fils = [threading.Thread(target=ouvrir) for _ in range(16)]
+    for fil in fils:
+        fil.start()
+    for fil in fils:
+        fil.join(2)
+    assert len(ouvertures) == 16 and ouvertures.count(True) == 1
+    assert not moteur._edge_autorise()
+    horloge.t += tts.PAUSE_EDGE_S
+    assert moteur._edge_autorise()
+
+
+def test_verrou_libre_pendant_les_syntheses(faux_edge, faux_gtts, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    tenu = []
+    faux_edge.pendant = faux_gtts.pendant = lambda: tenu.append(moteur._verrou_disjoncteur.locked())
+    faux_edge.panne_globale = OSError("réseau coupé")
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == [lu_par_gtts("Bonjour.")]
+    assert tenu == [False, False]  # pendant la synthèse edge, puis pendant la synthèse gtts
+
+
+def test_reponses_concurrentes_sur_une_instance_partagee(faux_edge, faux_gtts, tmp_path, horloge, caplog):
+    caplog.set_level(logging.DEBUG, logger="faq_assistant.tts")
+    faux_edge.panne_globale = OSError("réseau coupé")
+    textes = [f"Réponse {rang}." for rang in ("un", "deux", "trois", "quatre", "cinq", "six")]
+    faux_edge.delais = dict.fromkeys(textes, 0.05)  # les essais edge se chevauchent avant la première panne
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    depart, resultats = threading.Barrier(len(textes)), {}
+
+    def repondre(texte):
+        depart.wait()
+        resultats[texte] = contenus(moteur.synthesize_stream(texte))
+
+    fils = [threading.Thread(target=repondre, args=(texte,)) for texte in textes]
+    for fil in fils:
+        fil.start()
+    for fil in fils:
+        fil.join(5)
+    assert resultats == {texte: [lu_par_gtts(texte)] for texte in textes}
+    avertissements = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len([m for m in avertissements if "edge indisponible" in m]) == 1  # une seule ouverture
+
+
+# ---- disjoncteur : durée ---------------------------------------------------------
+
+def test_disjoncteur_edge_non_retente_avant_60_s(faux_edge, faux_gtts, tmp_path, horloge):
+    faux_edge.pannes["Un."] = OSError("réseau coupé")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    list(moteur.synthesize_stream("Un."))
+    horloge.t += tts.PAUSE_EDGE_S - 0.1
+    assert contenus(moteur.synthesize_stream("Deux.")) == [lu_par_gtts("Deux.")]
+    assert [a.texte for a in faux_edge.appels] == ["Un."]
+
+
+def test_disjoncteur_edge_retente_apres_60_s(faux_edge, faux_gtts, tmp_path, horloge):
+    faux_edge.pannes["Un."] = OSError("réseau coupé")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    list(moteur.synthesize_stream("Un."))
+    horloge.t += tts.PAUSE_EDGE_S
+    assert contenus(moteur.synthesize_stream("Deux.")) == ["Deux."]
+
+
+def test_nouvel_echec_au_reessai_rouvre_le_disjoncteur(faux_edge, faux_gtts, tmp_path, horloge):
+    faux_edge.panne_globale = OSError("réseau coupé")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    list(moteur.synthesize_stream("Un."))
+    horloge.t += tts.PAUSE_EDGE_S
+    list(moteur.synthesize_stream("Deux."))  # réessai raté : nouvelle pause de 60 s
+    horloge.t += tts.PAUSE_EDGE_S - 0.1
+    list(moteur.synthesize_stream("Trois."))
+    assert [a.texte for a in faux_edge.appels] == ["Un.", "Deux."]
+    horloge.t += 0.1
+    faux_edge.panne_globale = None
+    assert contenus(moteur.synthesize_stream("Quatre.")) == ["Quatre."]
+
+
+def test_cache_edge_servi_disjoncteur_ouvert_et_reseau_coupe(faux_edge, faux_gtts, tmp_path, horloge):
+    premiers = list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Bonjour. Au revoir."))  # pré-générés
+    faux_edge.panne_globale = OSError("hors ligne")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("hors ligne")
+    hors_ligne = EdgeTTS(cache_dir=tmp_path)
+    hors_ligne._couper_edge()
+    assert list(hors_ligne.synthesize_stream("Bonjour. Au revoir.")) == premiers
+    assert len(faux_edge.appels) == 2 and faux_gtts.appels == []
+
+
+# ---- une seule voix par réponse --------------------------------------------------
+
+def test_apres_la_bascule_les_phrases_suivantes_restent_sur_gtts(faux_edge, faux_gtts, tmp_path, monkeypatch):
+    monkeypatch.setattr(tts, "PAUSE_EDGE_S", 0.0)  # disjoncteur neutralisé : seule la règle d-t2 joue
+    faux_edge.pannes["Un."] = OSError("réseau coupé")
+    chemins = list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Un. Deux. Trois. Quatre."))
+    assert contenus(chemins) == [lu_par_gtts(p) for p in ("Un.", "Deux.", "Trois.", "Quatre.")]
+    assert not {"Trois.", "Quatre."} & {a.texte for a in faux_edge.appels}
+
+
+def test_phrase_prete_en_edge_apres_une_phrase_gtts_refaite_en_gtts(faux_edge, faux_gtts, tmp_path):
+    faux_edge.pannes["Un."] = OSError("réseau coupé")
+    faux_edge.attentes["Un."] = faux_edge.fins["Deux."] = threading.Event()  # « un » échoue après « deux »
+    chemins = list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Un. Deux."))
+    assert contenus(chemins) == [lu_par_gtts("Un."), lu_par_gtts("Deux.")]
+    assert (tmp_path / f"{cle_edge('Deux.')}.mp3").read_text(encoding="utf-8") == "Deux."  # gardée en cache
+
+
+def test_phrases_deja_lues_en_edge_conservees(faux_edge, faux_gtts, tmp_path):
+    faux_edge.pannes["Deux."] = OSError("réseau coupé")
+    chemins = list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Un. Deux. Trois."))
+    assert contenus(chemins) == ["Un.", lu_par_gtts("Deux."), lu_par_gtts("Trois.")]
 
 
 # ---- contrat ---------------------------------------------------------------------
 
 def test_constructeur_sans_argument_sans_import_ni_disque(monkeypatch, tmp_path):
-    monkeypatch.setitem(sys.modules, "edge_tts", None)  # edge-tts absent, comme dans la ci
+    monkeypatch.setitem(sys.modules, "edge_tts", None)  # ni edge-tts ni gtts, comme dans la ci
+    monkeypatch.setitem(sys.modules, "gtts", None)
     monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path / "cache"))
     moteur = EdgeTTS()
     assert (moteur.voice, moteur.rate) == (SETTINGS.tts_voice, SETTINGS.tts_rate)
@@ -200,7 +768,11 @@ def test_constructeur_sans_argument_sans_import_ni_disque(monkeypatch, tmp_path)
         next(flux)
 
 
+# ---- pipeline réel ---------------------------------------------------------------
+
 REPONSE = "Le kilowattheure coûte 136,49 francs en deuxième tranche. Tapez 804 pour vérifier."
+PHRASE_1 = "Le kilowattheure coûte cent trente-six virgule quarante-neuf francs en deuxième tranche."
+PHRASE_2 = "Tapez huit, zéro, quatre pour vérifier."
 
 
 class _ASR:
@@ -213,18 +785,36 @@ class _Recherche:
         return Match("Q23", "Combien coûte le kilowattheure ?", REPONSE, 0.95)
 
 
+def lancer_pipeline(moteur):
+    return list(Pipeline(_ASR(), _Recherche(), moteur).run_stream("note.ogg"))
+
+
 def test_pipeline_affiche_le_texte_brut_et_lit_le_texte_normalise(faux_edge, tmp_path):
-    flux = list(Pipeline(_ASR(), _Recherche(), EdgeTTS(cache_dir=tmp_path)).run_stream("note.ogg"))
-    chemins = [chemin for chemin, _ in flux if chemin is not None]
+    flux = lancer_pipeline(EdgeTTS(cache_dir=tmp_path))
     reponse = flux[-1][1]
     assert reponse.status == "ok" and reponse.text == REPONSE  # l'écran garde les chiffres
-    assert contenus(chemins) == ["Le kilowattheure coûte cent trente-six virgule quarante-neuf francs en "
-                                 "deuxième tranche.", "Tapez huit, zéro, quatre pour vérifier."]
+    assert contenus(c for c, _ in flux if c is not None) == [PHRASE_1, PHRASE_2]
     assert not any(re.search(r"\d", a.texte) for a in faux_edge.appels)
 
 
-def test_panne_edge_le_pipeline_affiche_le_texte_seul(faux_edge, tmp_path):
+def test_edge_en_panne_le_pipeline_lit_la_reponse_avec_gtts(faux_edge, faux_gtts, tmp_path):
     faux_edge.panne_globale = OSError("réseau indisponible")
-    flux = list(Pipeline(_ASR(), _Recherche(), EdgeTTS(cache_dir=tmp_path)).run_stream("note.ogg"))
+    flux = lancer_pipeline(EdgeTTS(cache_dir=tmp_path))
+    assert contenus(c for c, _ in flux if c is not None) == [lu_par_gtts(PHRASE_1), lu_par_gtts(PHRASE_2)]
+    assert flux[-1][1].status == "ok" and flux[-1][1].text == REPONSE
+
+
+def test_deux_moteurs_en_panne_le_pipeline_affiche_le_texte_seul(faux_edge, faux_gtts, tmp_path):
+    faux_edge.panne_globale = OSError("réseau indisponible")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("Failed to connect")
+    flux = lancer_pipeline(EdgeTTS(cache_dir=tmp_path))
     assert all(chemin is None for chemin, _ in flux)
     assert flux[-1][1].status == "ok" and flux[-1][1].text == REPONSE
+
+
+def test_panne_des_deux_moteurs_en_milieu_de_reponse(faux_edge, faux_gtts, tmp_path):
+    faux_edge.pannes[PHRASE_2] = OSError("réseau coupé")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("Failed to connect")
+    flux = lancer_pipeline(EdgeTTS(cache_dir=tmp_path))
+    assert contenus(c for c, _ in flux if c is not None) == [PHRASE_1]  # 1re phrase lue, puis texte seul
+    assert flux[0][0] is not None and flux[-1][1].status == "ok" and flux[-1][1].text == REPONSE
