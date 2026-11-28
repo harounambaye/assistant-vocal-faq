@@ -11,7 +11,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from faq_assistant import asr
-from faq_assistant.asr import PROMPT_METIER, WhisperASR, charger_modele, choisir_materiel
+from faq_assistant.asr import PROMPT_METIER, WhisperASR, charger_modele, chemin_du_modele, choisir_materiel
 from faq_assistant.config import MSG_ERROR, MSG_NO_SPEECH, SETTINGS
 from faq_assistant.pipeline import Pipeline
 from faq_assistant.types import Match, Transcript
@@ -19,23 +19,69 @@ from faq_assistant.types import Match, Transcript
 
 @pytest.fixture
 def faux_moteur(monkeypatch):
-    """remplace faster_whisper et ctranslate2 ; expose la liste des chargements."""
-    chargements = []
+    """remplace faster_whisper, ctranslate2 et numpy ; pannes réglables par test, appels enregistrés."""
+    etat = SimpleNamespace(chargements=[], telechargements=[], fumees=[], liberations=[], chemins={},
+                           pannes_telechargement={}, pannes_chargement={}, panne_calcul=None,
+                           panne_liberation=None)
+
+    # même signature que faster_whisper.download_model ; renvoie le nom tel quel par défaut
+    def download_model(size_or_id, output_dir=None, local_files_only=False, cache_dir=None, revision=None,
+                       use_auth_token=None):
+        etat.telechargements.append(size_or_id)
+        if size_or_id in etat.pannes_telechargement:
+            raise etat.pannes_telechargement[size_or_id]
+        return etat.chemins.get(size_or_id, size_or_id)
 
     class FauxWhisperModel:
         # même ordre de paramètres que faster_whisper.WhisperModel
         def __init__(self, model_size_or_path, device="auto", device_index=0, compute_type="default"):
-            chargements.append((model_size_or_path, device, compute_type))
+            if device in etat.pannes_chargement:
+                raise etat.pannes_chargement[device]
+            etat.chargements.append((model_size_or_path, device, compute_type))
+
+            # imite ctranslate2.models.Whisper.unload_model(to_cpu=False)
+            def unload_model(to_cpu=False):
+                etat.liberations.append(model_size_or_path)
+                if etat.panne_liberation is not None:
+                    raise etat.panne_liberation
+
+            self.model = SimpleNamespace(unload_model=unload_model)
+
+        def transcribe(self, audio, **options):
+            etat.fumees.append((len(audio), options))
+            return self.segments(), SimpleNamespace(language="fr")
+
+        @staticmethod
+        def segments():
+            if etat.panne_calcul is not None:  # comme faster-whisper : la panne survient à l'itération
+                raise etat.panne_calcul
+            yield from ()
 
     faster_whisper = ModuleType("faster_whisper")
     faster_whisper.WhisperModel = FauxWhisperModel
+    faster_whisper.download_model = download_model
     ctranslate2 = ModuleType("ctranslate2")
     ctranslate2.get_cuda_device_count = lambda: 1
-    monkeypatch.setitem(sys.modules, "faster_whisper", faster_whisper)
-    monkeypatch.setitem(sys.modules, "ctranslate2", ctranslate2)
+    numpy = ModuleType("numpy")
+    numpy.float32 = "float32"
+    numpy.zeros = lambda n, dtype=None: [0.0] * n
+    for nom, module in (("faster_whisper", faster_whisper), ("ctranslate2", ctranslate2), ("numpy", numpy)):
+        monkeypatch.setitem(sys.modules, nom, module)
+    monkeypatch.delenv("WHISPER_MODEL_CPU", raising=False)
+    etat.ctranslate2 = ctranslate2
     charger_modele.cache_clear()
-    yield SimpleNamespace(chargements=chargements, ctranslate2=ctranslate2)
+    chemin_du_modele.cache_clear()
+    yield etat
     charger_modele.cache_clear()
+    chemin_du_modele.cache_clear()
+
+
+@pytest.fixture
+def moteur(faux_moteur, monkeypatch):
+    """faux moteur avec les valeurs par défaut de config.py, quel que soit l'environnement du poste."""
+    monkeypatch.setattr(asr, "SETTINGS", replace(SETTINGS, whisper_model="large-v3-turbo",
+                                                 whisper_compute="float16"))
+    return faux_moteur
 
 
 def test_sans_argument_charge_le_modele_de_la_config(faux_moteur):
@@ -93,6 +139,129 @@ def test_modele_injecte_sans_chargement_ni_detection_gpu(faux_moteur):
     reco = WhisperASR(model=faux)
     assert reco.model is faux and faux_moteur.chargements == []
     assert reco.device is None and reco.compute_type is None
+
+
+# ---- choix gpu / cpu, test de fumée et repli -------------------------------------
+
+def materiel(reco):
+    return reco.model_name, reco.device, reco.compute_type
+
+
+def test_sans_gpu_small_en_int8_sans_test_de_fumee(moteur):
+    moteur.ctranslate2.get_cuda_device_count = lambda: 0
+    reco = WhisperASR()
+    assert moteur.chargements == [("small", "cpu", "int8")] and materiel(reco) == ("small", "cpu", "int8")
+    assert moteur.fumees == []
+
+
+def test_sans_gpu_whisper_model_cpu_remplace_small(moteur, monkeypatch):
+    moteur.ctranslate2.get_cuda_device_count = lambda: 0
+    monkeypatch.setenv("WHISPER_MODEL_CPU", "base")
+    assert materiel(WhisperASR()) == ("base", "cpu", "int8")
+
+
+def test_sans_gpu_le_modele_explicite_reste_prioritaire(moteur, monkeypatch):
+    moteur.ctranslate2.get_cuda_device_count = lambda: 0
+    monkeypatch.setenv("WHISPER_MODEL_CPU", "base")
+    assert materiel(WhisperASR("medium")) == ("medium", "cpu", "int8")
+
+
+def test_gpu_retenu_apres_un_test_de_fumee_reussi(moteur):
+    reco = WhisperASR()
+    assert materiel(reco) == ("large-v3-turbo", "cuda", "float16")
+    assert moteur.fumees == [(16000, {"language": "fr", "vad_filter": False, "beam_size": 1,
+                                      "temperature": 0.0})]
+    assert moteur.liberations == []
+
+
+@pytest.mark.parametrize("panne", [
+    RuntimeError("CUDA failed with error out of memory"),
+    ValueError("Requested float16 compute type, but the target device or backend do not support "
+               "efficient float16 computation."),
+], ids=["memoire_gpu", "float16_non_supporte"])
+def test_panne_gpu_au_chargement_repli_small_sur_cpu(moteur, caplog, panne):
+    moteur.pannes_chargement["cuda"] = panne
+    reco = WhisperASR()
+    assert moteur.chargements == [("small", "cpu", "int8")] and materiel(reco) == ("small", "cpu", "int8")
+    assert "repli sur cpu" in caplog.text
+
+
+def test_panne_gpu_au_premier_calcul_liberee_puis_repli(moteur):
+    moteur.panne_calcul = RuntimeError("cuBLAS failed with status CUBLAS_STATUS_NOT_INITIALIZED")
+    reco = WhisperASR()
+    assert moteur.chargements == [("large-v3-turbo", "cuda", "float16"), ("small", "cpu", "int8")]
+    assert moteur.liberations == ["large-v3-turbo"] and materiel(reco) == ("small", "cpu", "int8")
+
+
+def test_echec_de_liberation_ne_masque_pas_la_panne_du_test_de_fumee(moteur, caplog):
+    panne = RuntimeError("cuBLAS failed with status CUBLAS_STATUS_EXECUTION_FAILED")
+    moteur.panne_calcul = panne
+    moteur.panne_liberation = OSError("pilote cuda hors service")  # ni RuntimeError ni ValueError
+    with pytest.raises(RuntimeError) as remontee:
+        charger_modele("large-v3-turbo", "cuda", "float16")
+    assert remontee.value is panne and moteur.liberations == ["large-v3-turbo"]
+    assert "mémoire gpu non libérée : pilote cuda hors service" in caplog.text
+    # la panne d'origine atteint bien WhisperASR, qui bascule sur le cpu
+    assert materiel(WhisperASR()) == ("small", "cpu", "int8")
+
+
+def test_modele_gpu_defaillant_jamais_reutilise_par_le_cache(moteur):
+    moteur.panne_calcul = RuntimeError("CUDA failed with error out of memory")
+    defaillant = WhisperASR()
+    moteur.panne_calcul = None
+    retabli = WhisperASR()
+    assert [device for _, device, _ in moteur.chargements] == ["cuda", "cpu", "cuda"]  # gpu rechargé
+    assert materiel(retabli) == ("large-v3-turbo", "cuda", "float16")
+    assert retabli.model is not defaillant.model
+
+
+def test_repli_cpu_garde_le_modele_explicite(moteur):
+    moteur.pannes_chargement["cuda"] = RuntimeError("CUDA failed with error unknown error")
+    assert materiel(WhisperASR("medium")) == ("medium", "cpu", "int8")
+
+
+def test_echec_aussi_sur_cpu_remonte(moteur):
+    moteur.pannes_chargement.update(cuda=RuntimeError("CUDA failed with error out of memory"),
+                                    cpu=RuntimeError("Unable to open file 'model.bin'"))
+    with pytest.raises(RuntimeError, match="model.bin"):
+        WhisperASR()
+
+
+def test_erreur_python_au_chargement_gpu_remonte_sans_repli(moteur):
+    moteur.pannes_chargement["cuda"] = TypeError("bug d'appel")
+    with pytest.raises(TypeError):
+        WhisperASR()
+    assert moteur.chargements == []
+
+
+def test_erreur_python_au_test_de_fumee_liberee_et_remontee_sans_repli(moteur):
+    moteur.panne_calcul = TypeError("bug d'appel")
+    with pytest.raises(TypeError):
+        WhisperASR()
+    assert moteur.liberations == ["large-v3-turbo"] and moteur.chargements == [
+        ("large-v3-turbo", "cuda", "float16")]
+
+
+@pytest.mark.parametrize("erreur", [ValueError("Invalid model size 'large-v3-turbbo'"),
+                                    ConnectionError("réseau indisponible")], ids=["nom_invalide", "reseau"])
+def test_erreur_de_telechargement_remonte_sans_repli_ni_chargement(moteur, monkeypatch, erreur):
+    monkeypatch.setattr(asr, "SETTINGS", replace(asr.SETTINGS, whisper_model="large-v3-turbbo"))
+    moteur.pannes_telechargement["large-v3-turbbo"] = erreur
+    with pytest.raises(type(erreur)):
+        WhisperASR()
+    assert moteur.chargements == []
+
+
+def test_dossier_local_charge_sans_telechargement(moteur, tmp_path):
+    WhisperASR(str(tmp_path))
+    assert moteur.telechargements == [] and moteur.chargements[0][0] == str(tmp_path)
+
+
+def test_le_dossier_telecharge_est_celui_qui_est_charge(moteur):
+    moteur.chemins["large-v3-turbo"] = "cache/faster-whisper-large-v3-turbo"
+    reco = WhisperASR()
+    assert moteur.chargements == [("cache/faster-whisper-large-v3-turbo", "cuda", "float16")]
+    assert reco.model_name == "large-v3-turbo"
 
 
 # ---- transcription ---------------------------------------------------------------

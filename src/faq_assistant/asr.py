@@ -3,8 +3,12 @@
 Contrat : WhisperASR().transcribe(audio_path) -> Transcript (voir types.ASR).
 
 Choix retenus :
-1. faster-whisper avec le modèle de config.py (large-v3-turbo par défaut), chargé une seule
-   fois par configuration ; gpu avec le type configuré (float16), sinon cpu en int8.
+1. faster-whisper, chargé une seule fois par configuration. gpu : modèle de config.py
+   (WHISPER_MODEL, large-v3-turbo par défaut) avec le type configuré, retenu seulement après un
+   test de fumée (1 s de silence réellement décodée). sans gpu, ou si ctranslate2 signale une
+   panne gpu (RuntimeError, ValueError) : WHISPER_MODEL_CPU (small par défaut) en int8 sur cpu.
+   un nom passé explicitement (benchmark) reste prioritaire, repli compris. le téléchargement
+   est séparé du chargement : un nom invalide ou une panne réseau remonte, sans repli.
 2. audio décodé en 16 khz mono par pyav, embarqué dans faster-whisper (notes whatsapp ogg,
    téléphone 8 khz), puis tronqué à SETTINGS.max_audio_s.
 3. language="fr" forcé, vad_filter=True (silero : pas de texte inventé sur le silence),
@@ -24,6 +28,7 @@ Choix retenus :
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Iterable
 from functools import cache
 from typing import Any
@@ -48,6 +53,13 @@ PROMPT_METIER = (
     "Sama compteur dafa bip, naka laay def ? Ñaata kilowatt moo ma des ?"
 )
 
+MODELE_CPU = "small"  # d2 : turbo trop lent sur cpu ; surchargeable par WHISPER_MODEL_CPU
+# test de fumée : vad coupé pour forcer l'encodeur, une seule passe de décodage
+OPTIONS_FUMEE: dict[str, Any] = {"language": "fr", "vad_filter": False, "beam_size": 1, "temperature": 0.0}
+# exceptions c++ de ctranslate2 traduites par pybind11 : erreurs cuda, cublas, cudnn -> RuntimeError ;
+# type de calcul non supporté par le gpu, paquet compilé sans cuda -> ValueError
+PANNES_GPU = (RuntimeError, ValueError)
+
 
 def nombre_de_gpu() -> int:
     """nombre de gpu cuda visibles par ctranslate2 (0 sans gpu)."""
@@ -65,12 +77,42 @@ def choisir_materiel(nb_gpu: int, compute_type: str) -> tuple[str, str]:
 
 
 @cache
-def charger_modele(model_name: str, device: str, compute_type: str) -> Any:
-    """un seul chargement par configuration, partagé par l'app, l'évaluation et le benchmark."""
+def chemin_du_modele(model_name: str) -> str:
+    """dossier local du modèle, téléchargé au besoin ; nom invalide ou réseau : l'erreur remonte."""
+    if os.path.isdir(model_name):
+        return model_name
+    from faster_whisper import download_model  # import tardif : la ci n'installe pas faster-whisper
+
+    return download_model(model_name)
+
+
+@cache
+def charger_modele(chemin: str, device: str, compute_type: str) -> Any:
+    """un seul chargement par configuration, partagé par l'app, l'évaluation et le benchmark.
+    une exception (chargement ou test de fumée) n'est jamais mise en cache : le prochain appel réessaie."""
     from faster_whisper import WhisperModel  # import tardif : la ci n'installe pas faster-whisper
 
-    log.info("chargement de whisper %s sur %s (%s)", model_name, device, compute_type)
-    return WhisperModel(model_name, device=device, compute_type=compute_type)
+    log.info("chargement de whisper %s sur %s (%s)", chemin, device, compute_type)
+    modele = WhisperModel(chemin, device=device, compute_type=compute_type)
+    if device == "cuda":
+        tester_le_gpu(modele)
+    return modele
+
+
+def tester_le_gpu(modele: Any) -> None:
+    """fait réellement calculer le modèle : certaines pannes cuda n'apparaissent qu'au premier calcul.
+    en cas d'échec, libère la mémoire gpu puis relance l'erreur d'origine."""
+    import numpy as np  # dépendance de faster-whisper, absente de la ci
+
+    try:
+        segments, _ = modele.transcribe(np.zeros(FREQUENCE_HZ, dtype=np.float32), **OPTIONS_FUMEE)
+        list(segments)  # faster-whisper décode à la demande : le calcul a lieu ici
+    except Exception:
+        try:
+            modele.model.unload_model()  # ctranslate2 : détache le modèle et vide le cache cuda
+        except Exception as erreur:  # la libération ne doit jamais masquer la panne d'origine
+            log.warning("mémoire gpu non libérée : %s", erreur)
+        raise
 
 
 def decoder_audio(audio_path: str) -> Any | None:
@@ -120,15 +162,32 @@ class WhisperASR:
     def __init__(self, model_name: str | None = None, model: Any | None = None,
                  prompt: str | None = PROMPT_METIER):
         """model : faux modèle injecté par les tests, sinon chargement selon config.py ;
+        model_name explicite (benchmark) : prioritaire sur gpu comme sur cpu ;
         prompt=None : transcription sans prompt métier."""
         self.model_name = model_name or SETTINGS.whisper_model
         self.prompt = prompt
         self.device: str | None = None
         self.compute_type: str | None = None
-        if model is None:
-            self.device, self.compute_type = choisir_materiel(nombre_de_gpu(), SETTINGS.whisper_compute)
-            model = charger_modele(self.model_name, self.device, self.compute_type)
-        self.model = model
+        self.model = model if model is not None else self._charger(model_name)
+
+    def _charger(self, demande: str | None) -> Any:
+        """gpu d'abord, cpu en repli ; les attributs ne décrivent que le modèle effectivement chargé."""
+        device, compute = choisir_materiel(nombre_de_gpu(), SETTINGS.whisper_compute)
+        if device == "cuda":
+            nom = demande or SETTINGS.whisper_model
+            chemin = chemin_du_modele(nom)  # hors du try : nom invalide ou réseau ne sont pas des pannes gpu
+            try:
+                modele = charger_modele(chemin, device, compute)
+            except PANNES_GPU as panne:
+                log.warning("gpu inutilisable pour whisper %s, repli sur cpu : %s", nom, panne)
+            else:
+                self.model_name, self.device, self.compute_type = nom, device, compute
+                return modele
+            device, compute = choisir_materiel(0, SETTINGS.whisper_compute)
+        nom = demande or os.getenv("WHISPER_MODEL_CPU", MODELE_CPU)
+        modele = charger_modele(chemin_du_modele(nom), device, compute)
+        self.model_name, self.device, self.compute_type = nom, device, compute
+        return modele
 
     def transcribe(self, audio_path: str) -> Transcript:
         audio = decoder_audio(audio_path)
