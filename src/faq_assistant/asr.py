@@ -14,8 +14,12 @@ Choix retenus :
    derniers jetons et, avec condition_on_previous_text=False, ne l'applique qu'à la première
    fenêtre de 30 s, soit tout l'audio après troncature. prompt=None le désactive (benchmark).
 5. Transcript : texte des segments, langue, durée après vad ; avg_logprob et no_speech_prob
-   sont des moyennes pondérées par la durée des segments. sans segment : texte vide et
-   no_speech_prob = 1.0.
+   sont des moyennes pondérées par la durée des segments. sans segment (silence éliminé par
+   le vad) : texte vide et no_speech_prob = 1.0.
+6. fichier absent, corrompu ou illisible par ffmpeg (av.error.FFmpegError), ou audio décodé
+   vide : avertissement dans le journal et Transcript(text="", no_speech_prob=1.0), sans appeler
+   le modèle ; le pipeline répond « je n'ai pas entendu ». ImportError, pannes du modèle (gpu)
+   et autres exceptions remontent : le pipeline répond « error ».
 """
 from __future__ import annotations
 
@@ -69,11 +73,22 @@ def charger_modele(model_name: str, device: str, compute_type: str) -> Any:
     return WhisperModel(model_name, device=device, compute_type=compute_type)
 
 
-def decoder_audio(audio_path: str) -> Any:
-    """audio mono en 16 khz (tableau numpy float32), quel que soit le format d'origine."""
-    from faster_whisper import decode_audio  # import tardif : la ci n'installe pas faster-whisper
+def decoder_audio(audio_path: str) -> Any | None:
+    """audio mono en 16 khz (tableau numpy float32), quel que soit le format d'origine ;
+    None si ffmpeg ne peut pas lire le fichier ou n'en tire aucun échantillon."""
+    # imports tardifs : la ci n'installe ni faster-whisper ni pyav, qui décode pour lui
+    from av.error import FFmpegError
+    from faster_whisper import decode_audio
 
-    return decode_audio(audio_path, sampling_rate=FREQUENCE_HZ)
+    try:
+        audio = decode_audio(audio_path, sampling_rate=FREQUENCE_HZ)
+    except FFmpegError as erreur:  # erreurs de lecture de ffmpeg seulement : un bug python remonte
+        log.warning("audio illisible (%s) : %s", type(erreur).__name__, erreur)
+        return None
+    if len(audio) == 0:
+        log.warning("aucun échantillon audio décodé : %s", audio_path)
+        return None
+    return audio
 
 
 def moyenne_ponderee(valeurs: list[float], poids: list[float]) -> float:
@@ -117,6 +132,8 @@ class WhisperASR:
 
     def transcribe(self, audio_path: str) -> Transcript:
         audio = decoder_audio(audio_path)
+        if audio is None:  # rien à transcrire : le modèle n'est pas appelé
+            return Transcript(text="", no_speech_prob=1.0)
         limite = int(SETTINGS.max_audio_s * FREQUENCE_HZ)
         if len(audio) > limite:
             log.info("audio de %.1f s tronqué à %.0f s", len(audio) / FREQUENCE_HZ, SETTINGS.max_audio_s)

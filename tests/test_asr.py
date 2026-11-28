@@ -12,9 +12,9 @@ import pytest
 
 from faq_assistant import asr
 from faq_assistant.asr import PROMPT_METIER, WhisperASR, charger_modele, choisir_materiel
-from faq_assistant.config import MSG_NO_SPEECH, SETTINGS
+from faq_assistant.config import MSG_ERROR, MSG_NO_SPEECH, SETTINGS
 from faq_assistant.pipeline import Pipeline
-from faq_assistant.types import Match
+from faq_assistant.types import Match, Transcript
 
 
 @pytest.fixture
@@ -114,19 +114,39 @@ class FauxModele:
         return (s for s in self.segments), info
 
 
+class FauxErreurFFmpeg(Exception):
+    """imite av.error.FFmpegError, base des erreurs de lecture de pyav."""
+
+
+# mêmes bases que dans pyav 19 (av/error.py) : erreur ffmpeg et exception standard
+class FauxFichierAbsent(FauxErreurFFmpeg, FileNotFoundError):
+    pass
+
+
+class FauxDonneesInvalides(FauxErreurFFmpeg, ValueError):
+    pass
+
+
 @pytest.fixture
 def faux_decodage(monkeypatch):
-    """remplace faster_whisper.decode_audio ; la durée de l'audio décodé se règle par test."""
-    etat = SimpleNamespace(duree_s=3.0, appels=[])
+    """remplace faster_whisper.decode_audio et av.error ; durée ou erreur du décodage réglées par test."""
+    etat = SimpleNamespace(duree_s=3.0, erreur=None, appels=[])
 
     # même signature que faster_whisper.decode_audio
     def decode_audio(input_file, sampling_rate=16000, split_stereo=False):
         etat.appels.append((input_file, sampling_rate))
+        if etat.erreur is not None:
+            raise etat.erreur
         return [0.0] * int(etat.duree_s * sampling_rate)
 
     faster_whisper = ModuleType("faster_whisper")
     faster_whisper.decode_audio = decode_audio
-    monkeypatch.setitem(sys.modules, "faster_whisper", faster_whisper)
+    av_error = ModuleType("av.error")
+    av_error.FFmpegError = FauxErreurFFmpeg
+    av = ModuleType("av")
+    av.error = av_error
+    for nom, module in (("faster_whisper", faster_whisper), ("av", av), ("av.error", av_error)):
+        monkeypatch.setitem(sys.modules, nom, module)
     return etat
 
 
@@ -183,6 +203,66 @@ def test_audio_court_transmis_en_entier(faux_decodage):
     modele = FauxModele([segment(" ok", 0.0, 1.0)])
     WhisperASR(model=modele).transcribe("court.ogg")
     assert modele.appels[0][0] == 3 * 16000
+
+
+# ---- robustesse ------------------------------------------------------------------
+
+TRANSCRIPT_VIDE = Transcript(text="", no_speech_prob=1.0)
+
+
+@pytest.mark.parametrize("erreur", [FauxFichierAbsent(2, "No such file or directory"),
+                                    FauxDonneesInvalides("Invalid data found when processing input")],
+                         ids=["absent", "corrompu"])
+def test_fichier_illisible_transcription_vide_sans_modele(faux_decodage, caplog, erreur):
+    faux_decodage.erreur = erreur
+    modele = FauxModele([segment(" ok", 0.0, 1.0)])
+    assert WhisperASR(model=modele).transcribe("note.ogg") == TRANSCRIPT_VIDE
+    assert modele.appels == [] and "audio illisible" in caplog.text
+
+
+def test_audio_decode_vide_transcription_vide_sans_modele(faux_decodage, caplog):
+    faux_decodage.duree_s = 0
+    modele = FauxModele([segment(" ok", 0.0, 1.0)])
+    assert WhisperASR(model=modele).transcribe("vide.ogg") == TRANSCRIPT_VIDE
+    assert modele.appels == [] and "aucun échantillon" in caplog.text
+
+
+@pytest.mark.parametrize("erreur", [ValueError("bug de décodage"), TypeError("bug d'appel")])
+def test_erreur_logicielle_du_decodage_non_masquee(faux_decodage, erreur):
+    faux_decodage.erreur = erreur  # pas une erreur ffmpeg : elle ne doit pas devenir un silence
+    with pytest.raises(type(erreur)):
+        WhisperASR(model=FauxModele()).transcribe("note.ogg")
+
+
+def test_import_impossible_remonte(faux_decodage, monkeypatch):
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)  # paquet absent ou installation cassée
+    with pytest.raises(ImportError):
+        WhisperASR(model=FauxModele()).transcribe("note.ogg")
+
+
+class ModeleEnPanne(FauxModele):
+    """panne gpu à l'appel, ou pendant l'itération des segments (faster-whisper décode à la demande)."""
+
+    def __init__(self, differee):
+        super().__init__([segment(" ok", 0.0, 1.0)])
+        self.differee = differee
+
+    def transcribe(self, audio, **options):
+        if not self.differee:
+            raise RuntimeError("CUDA failed with error out of memory")
+        segments, info = super().transcribe(audio, **options)
+        return self.puis_panne(segments), info
+
+    @staticmethod
+    def puis_panne(segments):
+        yield from segments
+        raise RuntimeError("CUDA failed with error out of memory")
+
+
+@pytest.mark.parametrize("differee", [False, True], ids=["a_l_appel", "pendant_les_segments"])
+def test_panne_du_modele_remonte(faux_decodage, differee):
+    with pytest.raises(RuntimeError, match="CUDA"):
+        WhisperASR(model=ModeleEnPanne(differee)).transcribe("note.ogg")
 
 
 # ---- prompt métier ---------------------------------------------------------------
@@ -265,3 +345,25 @@ def test_pipeline_repond_a_une_question_transcrite(faux_decodage):
 def test_pipeline_silence_donne_pas_entendu(faux_decodage):
     r = repondre(FauxModele([], duree_apres_vad=0.0))
     assert r.status == "no_speech" and r.text == MSG_NO_SPEECH
+
+
+@pytest.mark.parametrize(("erreur", "duree_s"),
+                         [(FauxDonneesInvalides("Invalid data found when processing input"), 3.0),
+                          (None, 0.0)],
+                         ids=["illisible", "vide"])
+def test_pipeline_audio_illisible_ou_vide_donne_pas_entendu(faux_decodage, erreur, duree_s):
+    faux_decodage.erreur, faux_decodage.duree_s = erreur, duree_s
+    r = repondre(FauxModele([segment(" ok", 0.0, 1.0)]))
+    assert r.status == "no_speech" and r.text == MSG_NO_SPEECH
+
+
+@pytest.mark.parametrize("differee", [False, True], ids=["a_l_appel", "pendant_les_segments"])
+def test_pipeline_panne_du_modele_donne_erreur(faux_decodage, differee):
+    r = repondre(ModeleEnPanne(differee))
+    assert r.status == "error" and r.text == MSG_ERROR
+
+
+def test_pipeline_import_impossible_donne_erreur(faux_decodage, monkeypatch):
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
+    r = repondre(FauxModele())
+    assert r.status == "error" and r.text == MSG_ERROR
