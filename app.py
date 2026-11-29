@@ -6,7 +6,7 @@ Lancement Colab (GPU T4), la clé est copiée des secrets AVANT de lancer l'app 
     !python app.py --share
 
 Ce que fait l'app :
-- Awa, conseillère dessinée (assets/awa.svg) : se penche et tend l'oreille quand le client parle,
+- Fatou, conseillère dessinée (assets/fatou.svg) : se penche et tend l'oreille quand le client parle,
   réfléchit pendant la recherche, articule en suivant la voix de synthèse (assets/app.js) ;
 - micro en flux : transcription en direct ; « Pause » puis « Reprendre » continue la même
   question ; à l'arrêt, la question complète part dans le pipeline ;
@@ -265,7 +265,7 @@ def logo_html(assets: Path = ASSETS) -> str:
             return (f'<img class="wf-logo" alt="Senelec Woyofal" '
                     f'src="data:{mime[path.suffix]};base64,{data}">')
     bolt = ('<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">'
-            '<path d="M13.5 2 5 13.5h6L9.5 22 19 10h-6.2z" fill="#FFB400"/></svg>')
+            '<path d="M13.5 2 5 13.5h6L9.5 22 19 10h-6.2z" fill="#FFFFFF"/></svg>')
     return (f'<div class="wf-wordmark"><div class="wf-wordmark-icon">{bolt}</div>'
             '<div class="wf-wordmark-text">Senelec<span>WOYOFAL</span></div></div>')
 
@@ -279,11 +279,11 @@ def header_html(assets: Path = ASSETS) -> str:
 
 
 def stage_html() -> str:
-    return ('<div class="awa-stage" data-state="idle"><div class="awa-halo"></div>'
-            f'{read_asset("awa.svg")}'
-            '<div class="awa-status"><span class="awa-dot"></span>'
-            '<span id="awa-caption">Bonjour ! Posez votre question sur votre compteur Woyofal.</span></div>'
-            '<div class="awa-name">AWA · CONSEILLÈRE VIRTUELLE WOYOFAL</div></div>')
+    return ('<div class="fatou-stage" data-state="idle"><div class="fatou-halo"></div>'
+            f'{read_asset("fatou.svg")}'
+            '<div class="fatou-status"><span class="fatou-dot"></span>'
+            '<span id="fatou-caption">Bonjour ! Posez votre question sur votre compteur Woyofal.</span></div>'
+            '<div class="fatou-name">FATOU · CONSEILLÈRE VIRTUELLE WOYOFAL</div></div>')
 
 
 def _js(call: str) -> str:
@@ -346,7 +346,7 @@ def build_demo(pipelines: dict[bool, Pipeline], llm_ok: bool, questions: dict[st
                     gr.HTML('<p class="wf-who">Vous</p>', padding=False)
                     heard = gr.Markdown("_Appuyez sur le micro et parlez._")
                 with gr.Group(elem_classes=["wf-bubble", "wf-bubble-bot"]):
-                    gr.HTML('<p class="wf-who">Awa · Woyofal</p>', padding=False)
+                    gr.HTML('<p class="wf-who">Fatou · Woyofal</p>', padding=False)
                     answer = gr.Markdown("Bonjour ! Je réponds aux questions sur les compteurs "
                                          "Woyofal : crédit, recharge, codes, coupures…")
                 match = gr.Markdown(elem_classes=["wf-match"])
@@ -354,7 +354,7 @@ def build_demo(pipelines: dict[bool, Pipeline], llm_ok: bool, questions: dict[st
                 with gr.Group(elem_classes=["wf-card"]):
                     with gr.Row(equal_height=True):
                         mic = gr.Audio(sources=["microphone"], type="numpy", streaming=True,
-                                       label="Parlez à Awa", elem_id="micro", scale=4)
+                                       label="Parlez à Fatou", elem_id="micro", scale=4)
                         pause = gr.Button(PAUSE_LABEL, elem_id="pause-btn", scale=1, min_width=120)
                     with gr.Row(equal_height=True):
                         text = gr.Textbox(show_label=False, scale=5, container=False,
@@ -403,7 +403,7 @@ def launch_options() -> dict[str, Any]:
     import gradio as gr
 
     theme = gr.themes.Soft(
-        primary_hue=gr.themes.colors.blue, secondary_hue=gr.themes.colors.amber,
+        primary_hue=gr.themes.colors.blue, secondary_hue=gr.themes.colors.purple,
         neutral_hue=gr.themes.colors.slate, radius_size="lg",
         font=[gr.themes.GoogleFont("Plus Jakarta Sans"), "system-ui", "sans-serif"])
     return {"theme": theme, "css": read_asset("app.css"), "js": read_asset("app.js")}

@@ -1,9 +1,9 @@
 () => {
   // Interface Woyofal : états du personnage + synchronisation des lèvres. PROPRIÉTAIRE : Harouna.
   //
-  // États (attribut data-state de .awa-stage, mis par les événements Gradio via window.woyofal.set) :
+  // États (attribut data-state de .fatou-stage, mis par les événements Gradio via window.woyofal.set) :
   //   idle      : respire, cligne des yeux
-  //   listening : le client parle -> Awa se penche, main derrière l'oreille, ondes vers l'oreille
+  //   listening : le client parle -> Fatou se penche, main derrière l'oreille, ondes vers l'oreille
   //   paused    : enregistrement en pause
   //   thinking  : recherche de la réponse -> regard en l'air, bulle de pensée
   //   speaking  : la voix de synthèse joue -> la bouche suit le volume et le timbre en direct
@@ -43,19 +43,19 @@
   W.expectingReply = false;
   W.playing = null;
 
-  const stage = () => document.querySelector(".awa-stage");
+  const stage = () => document.querySelector(".fatou-stage");
 
   W.set = (state) => {
     W.state = state;
     const s = stage();
     if (s) s.dataset.state = state;
-    const caption = document.getElementById("awa-caption");
+    const caption = document.getElementById("fatou-caption");
     if (caption) caption.textContent = CAPTIONS[state] || "";
     document.body.classList.toggle("wf-recording", state === "listening" || state === "paused");
     if (state === "listening") {
       W.paused = false;
       W.expectingReply = false;
-      stopPlayback(); // le client reprend la parole : Awa se tait
+      stopPlayback(); // le client reprend la parole : Fatou se tait
     }
     if (state === "thinking") W.expectingReply = true;
   };
@@ -193,13 +193,13 @@
     open += (target - open) * (target > open ? 0.55 : 0.3); // ouvre vite, ferme plus doucement
     width += (targetWidth - width) * 0.25;
     const d = mouthPath(open, width);
-    for (const id of ["awa-mouth-shape", "awa-mouth-clip-path", "awa-lips"]) {
+    for (const id of ["fatou-mouth-shape", "fatou-mouth-clip-path", "fatou-lips"]) {
       const el = document.getElementById(id);
       if (el) el.setAttribute("d", d);
     }
-    const tongue = document.getElementById("awa-tongue");
+    const tongue = document.getElementById("fatou-tongue");
     if (tongue) tongue.setAttribute("cy", (MOUTH.cy + 3 + open * 9).toFixed(1));
-    const brows = document.getElementById("awa-brows");
+    const brows = document.getElementById("fatou-brows");
     if (brows) brows.style.transform = speaking ? `translateY(${(-open * 4).toFixed(1)}px)` : "";
     const s = stage();
     if (s) s.style.setProperty("--level", open.toFixed(3));

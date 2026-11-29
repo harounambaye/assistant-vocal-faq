@@ -110,7 +110,9 @@ def test_ai_voice_notice_is_always_visible():
 
 def test_stage_contains_every_animated_part():
     html = stage_html()
-    for part in ("awa-head", "awa-ear", "awa-hand", "awa-mouth-shape", "awa-think", "awa-caption"):
+    parts = ("fatou-head", "fatou-ear-glow", "fatou-hand", "fatou-fingers", "fatou-mouth-shape",
+             "fatou-think", "fatou-caption")
+    for part in parts:
         assert f'id="{part}"' in html
     assert 'data-state="idle"' in html
 

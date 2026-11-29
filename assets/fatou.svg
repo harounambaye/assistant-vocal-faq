@@ -1,117 +1,132 @@
-<svg id="awa" viewBox="0 0 360 420" xmlns="http://www.w3.org/2000/svg" role="img"
-     aria-label="Awa, conseillère virtuelle Woyofal (personnage dessiné)">
+<svg id="fatou" viewBox="0 0 360 420" xmlns="http://www.w3.org/2000/svg" role="img"
+     aria-label="Fatou, conseillère virtuelle Woyofal (personnage dessiné)">
   <defs>
-    <linearGradient id="awa-polo" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1A5BC4"/>
-      <stop offset="1" stop-color="#0B3C8C"/>
+    <!-- couleurs reprises du logo : bleu Woyofal, dégradé violet-magenta-corail Senelec -->
+    <linearGradient id="fatou-polo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3566B0"/>
+      <stop offset="1" stop-color="#23306B"/>
     </linearGradient>
-    <linearGradient id="awa-skin" x1="0" y1="0" x2="0" y2="1">
+    <linearGradient id="fatou-skin" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#B57A4E"/>
       <stop offset="1" stop-color="#9C6440"/>
     </linearGradient>
-    <clipPath id="awa-mouth-clip">
-      <path id="awa-mouth-clip-path" d="M160 246 Q180 258 200 246 Q180 252 160 246 Z"/>
+    <linearGradient id="fatou-veil" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7A3A8F"/>
+      <stop offset="0.6" stop-color="#A23C7C"/>
+      <stop offset="1" stop-color="#C84761"/>
+    </linearGradient>
+    <linearGradient id="fatou-veil-band" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#8E4199"/>
+      <stop offset="1" stop-color="#B84677"/>
+    </linearGradient>
+    <linearGradient id="fatou-veil-drape" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8A3A86"/>
+      <stop offset="1" stop-color="#6E2F7D"/>
+    </linearGradient>
+    <linearGradient id="fatou-wave" x1="1" y1="0" x2="0" y2="0">
+      <stop offset="0" stop-color="#F0A050"/>
+      <stop offset="1" stop-color="#E8423A"/>
+    </linearGradient>
+    <clipPath id="fatou-mouth-clip">
+      <path id="fatou-mouth-clip-path" d="M160 247 Q180 258 200 247 Q180 254 160 247 Z"/>
     </clipPath>
   </defs>
 
-  <ellipse class="awa-shadow" cx="180" cy="410" rx="118" ry="9"/>
+  <ellipse class="fatou-shadow" cx="180" cy="410" rx="118" ry="9"/>
 
-  <!-- ondes sonores qui entrent dans l'oreille (écoute) -->
-  <g id="awa-waves" fill="none" stroke="#FFB400" stroke-width="5" stroke-linecap="round">
-    <path class="w1" d="M318 182 Q328 202 318 222"/>
-    <path class="w2" d="M332 170 Q348 202 332 234"/>
-    <path class="w3" d="M346 158 Q368 202 346 246"/>
+  <!-- ondes sonores qui vont vers l'oreille (écoute) -->
+  <g id="fatou-waves" fill="none" stroke="url(#fatou-wave)" stroke-width="5" stroke-linecap="round">
+    <path class="w1" d="M322 188 Q332 208 322 228"/>
+    <path class="w2" d="M335 176 Q351 208 335 240"/>
+    <path class="w3" d="M348 164 Q370 208 348 252"/>
   </g>
 
-  <g id="awa-figure">
-    <g id="awa-breath">
-      <!-- corps -->
-      <g id="awa-body">
-        <rect x="160" y="258" width="40" height="52" rx="16" fill="#8E5634"/>
-        <path d="M60 470 L66 420 C66 336 108 302 180 302 C252 302 294 336 294 420 L300 470 Z" fill="url(#awa-polo)"/>
-        <path d="M146 303 L180 344 L214 303 L200 300 L180 322 L160 300 Z" fill="#FFB400"/>
-        <path d="M168 303 L180 318 L192 303 Z" fill="#8E5634"/>
-        <circle cx="236" cy="360" r="15" fill="#FFB400"/>
-        <path d="M239 348 L229 362 L236 362 L232 373 L243 357 L236 357 Z" fill="#0B3C8C"/>
+  <g id="fatou-figure">
+    <g id="fatou-breath">
+      <!-- corps : tenue bleu Woyofal, voile qui tombe sur les épaules -->
+      <g id="fatou-body">
+        <path d="M60 470 L66 420 C66 336 108 302 180 302 C252 302 294 336 294 420 L300 470 Z"
+              fill="url(#fatou-polo)"/>
+        <path d="M112 268 C92 312 70 338 60 382 C120 364 240 364 300 382
+                 C290 338 268 312 248 268 Z" fill="url(#fatou-veil-drape)"/>
+        <path d="M96 352 C140 340 220 340 264 352" fill="none" stroke="#C84761" stroke-width="3"
+              stroke-linecap="round" opacity=".55"/>
+        <circle cx="232" cy="402" r="15" fill="#E8423A"/>
+        <path d="M235 390 L225 404 L232 404 L228 415 L239 399 L232 399 Z" fill="#FFFFFF"/>
       </g>
 
       <!-- bras levé vers l'oreille (écoute) -->
-      <g id="awa-arm" fill="none" stroke-linecap="round">
-        <path d="M252 322 Q298 304 314 284" stroke="#0B3C8C" stroke-width="28"/>
-        <path d="M314 284 Q308 250 291 228" stroke="url(#awa-skin)" stroke-width="18"/>
+      <g id="fatou-arm" fill="none" stroke-linecap="round">
+        <path d="M250 334 Q300 316 318 292" stroke="#23306B" stroke-width="28"/>
+        <path d="M318 292 Q314 260 304 234" stroke="url(#fatou-skin)" stroke-width="18"/>
       </g>
 
       <!-- tête -->
-      <g id="awa-head">
-        <circle cx="180" cy="86" r="40" fill="#23160F"/>
-        <ellipse cx="180" cy="170" rx="94" ry="90" fill="#23160F"/>
+      <g id="fatou-head">
+        <!-- voile : couvre cheveux, oreilles et cou -->
+        <path d="M180 66 C266 66 300 140 296 214 C292 290 248 330 180 332
+                 C112 330 68 290 64 214 C60 140 94 66 180 66 Z" fill="url(#fatou-veil)"/>
+        <ellipse cx="180" cy="200" rx="78" ry="90" fill="url(#fatou-skin)"/>
+        <path d="M98 216 C96 140 134 100 180 100 C226 100 264 140 262 216
+                 C252 160 222 124 180 124 C138 124 108 160 98 216 Z" fill="url(#fatou-veil-band)"/>
+        <path d="M118 150 C140 116 220 116 242 150" fill="none" stroke="#D8708F" stroke-width="2.5"
+              stroke-linecap="round" opacity=".6"/>
 
-        <!-- main en cornet, derrière l'oreille -->
-        <g id="awa-hand">
-          <ellipse cx="288" cy="204" rx="19" ry="31" fill="#9C6440" transform="rotate(12 288 204)"/>
-          <path d="M281 228 Q296 226 300 212" fill="none" stroke="#7E4A2C" stroke-width="3" stroke-linecap="round"/>
+        <!-- l'oreille, sous le voile, s'illumine quand Fatou écoute -->
+        <circle id="fatou-ear-glow" cx="276" cy="206" r="26" fill="none" stroke="#F0A050" stroke-width="5"/>
+
+        <!-- main en cornet posée sur le voile, à l'oreille -->
+        <g id="fatou-hand">
+          <ellipse cx="298" cy="210" rx="17" ry="28" fill="#9C6440" transform="rotate(12 298 210)"/>
+          <path d="M291 234 Q305 232 309 218" fill="none" stroke="#7E4A2C" stroke-width="3" stroke-linecap="round"/>
+        </g>
+        <g id="fatou-fingers" fill="none" stroke="#A86B43" stroke-width="8" stroke-linecap="round">
+          <path d="M300 186 Q290 176 278 182"/>
+          <path d="M303 198 Q293 190 281 194"/>
         </g>
 
-        <ellipse cx="96" cy="198" rx="16" ry="22" fill="#A86B43"/>
-        <ellipse cx="98" cy="199" rx="8" ry="12" fill="#8E5634"/>
-        <circle id="awa-ear-glow" cx="265" cy="198" r="30" fill="none" stroke="#FFB400" stroke-width="5"/>
-        <g id="awa-ear">
-          <ellipse cx="264" cy="198" rx="16" ry="22" fill="#A86B43"/>
-          <ellipse cx="262" cy="199" rx="8" ry="12" fill="#8E5634"/>
-        </g>
-        <!-- doigts posés devant le haut de l'oreille : la main en cornet -->
-        <g id="awa-fingers" fill="none" stroke="#9C6440" stroke-width="8" stroke-linecap="round">
-          <path d="M291 178 Q282 168 270 174"/>
-          <path d="M295 190 Q286 181 275 184"/>
-        </g>
-        <circle cx="97" cy="224" r="4" fill="#FFB400"/>
-        <circle cx="263" cy="224" r="4" fill="#FFB400"/>
-
-        <ellipse cx="180" cy="198" rx="82" ry="92" fill="url(#awa-skin)"/>
-        <path d="M96 186 C92 112 136 86 180 86 C224 86 268 112 264 186
-                 C252 150 222 128 180 130 C138 132 108 150 96 186 Z" fill="#23160F"/>
-
-        <g id="awa-brows" fill="none" stroke="#23160F" stroke-width="6" stroke-linecap="round">
-          <path d="M128 164 Q146 153 164 161"/>
-          <path d="M196 161 Q214 153 232 164"/>
+        <g id="fatou-brows" fill="none" stroke="#2A1A14" stroke-width="6" stroke-linecap="round">
+          <path d="M130 166 Q147 156 164 163"/>
+          <path d="M196 163 Q213 156 230 166"/>
         </g>
 
-        <g id="awa-eyes">
+        <g id="fatou-eyes">
           <ellipse cx="146" cy="192" rx="14" ry="15" fill="#FFFFFF"/>
           <ellipse cx="214" cy="192" rx="14" ry="15" fill="#FFFFFF"/>
-          <g id="awa-pupils">
+          <g id="fatou-pupils">
             <circle cx="147" cy="194" r="8" fill="#2B1B12"/>
             <circle cx="215" cy="194" r="8" fill="#2B1B12"/>
             <circle cx="150" cy="190" r="3" fill="#FFFFFF"/>
             <circle cx="218" cy="190" r="3" fill="#FFFFFF"/>
           </g>
+          <path d="M131 184 L125 180 M229 184 L235 180" stroke="#2A1A14" stroke-width="3" stroke-linecap="round"/>
         </g>
 
         <path d="M177 206 Q181 222 189 219" fill="none" stroke="#7E4A2C" stroke-width="4" stroke-linecap="round"/>
-        <ellipse cx="124" cy="228" rx="14" ry="8" fill="#E07A5F" opacity=".35"/>
-        <ellipse cx="236" cy="228" rx="14" ry="8" fill="#E07A5F" opacity=".35"/>
+        <ellipse cx="126" cy="228" rx="13" ry="8" fill="#E76D51" opacity=".35"/>
+        <ellipse cx="234" cy="228" rx="13" ry="8" fill="#E76D51" opacity=".35"/>
 
         <!-- bouche : la forme est recalculée à chaque image par assets/app.js -->
-        <g id="awa-mouth">
-          <path id="awa-mouth-shape" d="M160 246 Q180 258 200 246 Q180 252 160 246 Z" fill="#4A1414"/>
-          <g clip-path="url(#awa-mouth-clip)">
+        <g id="fatou-mouth">
+          <path id="fatou-mouth-shape" d="M160 247 Q180 258 200 247 Q180 254 160 247 Z" fill="#4A1414"/>
+          <g clip-path="url(#fatou-mouth-clip)">
             <rect x="150" y="236" width="60" height="12" fill="#FFFFFF"/>
-            <ellipse id="awa-tongue" cx="180" cy="266" rx="13" ry="8" fill="#E2726B"/>
+            <ellipse id="fatou-tongue" cx="180" cy="252" rx="13" ry="8" fill="#E2726B"/>
           </g>
-          <path id="awa-lips" d="M160 246 Q180 258 200 246 Q180 252 160 246 Z"
-                fill="none" stroke="#7B3A2C" stroke-width="3" stroke-linejoin="round"/>
+          <path id="fatou-lips" d="M160 247 Q180 258 200 247 Q180 254 160 247 Z"
+                fill="none" stroke="#8A3B3A" stroke-width="3" stroke-linejoin="round"/>
         </g>
       </g>
     </g>
   </g>
 
   <!-- bulle de pensée (réflexion) -->
-  <g id="awa-think">
+  <g id="fatou-think">
     <circle cx="274" cy="96" r="6" fill="#FFFFFF"/>
     <circle cx="292" cy="76" r="9" fill="#FFFFFF"/>
     <ellipse cx="318" cy="46" rx="34" ry="22" fill="#FFFFFF"/>
-    <circle class="d1" cx="304" cy="46" r="4.5" fill="#0B3C8C"/>
-    <circle class="d2" cx="318" cy="46" r="4.5" fill="#0B3C8C"/>
-    <circle class="d3" cx="332" cy="46" r="4.5" fill="#0B3C8C"/>
+    <circle class="d1" cx="304" cy="46" r="4.5" fill="#7A3A8F"/>
+    <circle class="d2" cx="318" cy="46" r="4.5" fill="#C84761"/>
+    <circle class="d3" cx="332" cy="46" r="4.5" fill="#F0A050"/>
   </g>
 </svg>
