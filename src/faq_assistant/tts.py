@@ -28,10 +28,21 @@ Choix retenus :
    lecture (mêmes phrases, mêmes clés ; cache edge, edge, cache gtts, gtts ; une seule voix par
    texte), une phrase à la fois. un échec reste limité à sa phrase et figure au bilan. les .part
    de plus de AGE_MIN_PART_S, laissés par un processus tué en pleine écriture, sont supprimés.
-À venir : vérification hors ligne et ligne de commande (MT3.3b), lancement automatique (MT3.3c).
+9. vérification hors ligne (EdgeTTS.verifier_hors_ligne) : lecture seule, sans réseau ni moteur.
+   chaque mp3 est parcouru trame par trame (verifier_mp3) ; la structure est vérifiée, pas le son.
+   un fichier invalide est signalé, jamais supprimé, remplacé ni réparé.
+À venir : lancement automatique (MT3.3c).
+
+Ligne de commande, depuis la racine du dépôt (le paquet n'est pas installé : src dans PYTHONPATH) :
+    PowerShell : $env:PYTHONPATH = "src"; python -m faq_assistant.tts --verifier
+    Colab      : !PYTHONPATH=src python -m faq_assistant.tts --pregenerer
+--pregenerer prépare le cache puis le vérifie ; --verifier le vérifie seulement.
+dossier du cache : TTS_CACHE_DIR, sinon .cache/tts.
+codes de sortie : 0 complet et valide, 1 incomplet, 2 erreur d'usage, 3 invalide, 4 absent.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
 import json
@@ -65,6 +76,12 @@ FIN_DE_PHRASE = re.compile(r"(?<=[.!?…])\s+")
 AGE_MIN_PART_S = 60.0  # un .part plus ancien est orphelin : l'écriture d'un mp3 en mémoire dure des ms
 MESSAGES_SYSTEME = {"MSG_ERROR": MSG_ERROR, "MSG_NO_SPEECH": MSG_NO_SPEECH,
                     "MSG_UNKNOWN": MSG_UNKNOWN, "MSG_URGENT": MSG_URGENT}  # envoyés au tts par pipeline.py
+CODES_DE_SORTIE = {"complet": 0, "incomplet": 1, "invalide": 3, "absent": 4}  # 2 : erreur d'usage (argparse)
+# mpeg couche 3 : débits en kbit/s par indice et fréquences en hz par code de version (3 : mpeg-1,
+# 2 : mpeg-2, 0 : mpeg-2.5), comme mutagen/mp3/__init__.py
+_DEBITS_MPEG1 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+_DEBITS_MPEG2 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)
+_FREQUENCES = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
 
 
 class EdgeIndisponible(RuntimeError):
@@ -109,6 +126,67 @@ def en_cache(fichier: Path) -> bool:
     return fichier.is_file() and fichier.stat().st_size > 0
 
 
+def _longueur_trame(entete: bytes) -> int | None:
+    """octets d'une trame mpeg couche 3 d'après ses 4 octets d'en-tête ; None si l'en-tête est invalide."""
+    if len(entete) < 4 or entete[0] != 0xFF or (entete[1] & 0xE0) != 0xE0:
+        return None
+    version, couche = (entete[1] >> 3) & 0b11, (entete[1] >> 1) & 0b11  # couche 1 : couche 3 (mp3)
+    indice_debit, indice_frequence = entete[2] >> 4, (entete[2] >> 2) & 0b11
+    if version == 1 or couche != 1 or indice_debit in (0, 15) or indice_frequence == 3:
+        return None  # version réservée, autre couche, débit libre ou interdit, fréquence réservée
+    debit = (_DEBITS_MPEG1 if version == 3 else _DEBITS_MPEG2)[indice_debit] * 1000
+    echantillons_sur_8 = 144 if version == 3 else 72  # 1152 ou 576 échantillons par trame
+    return echantillons_sur_8 * debit // _FREQUENCES[version][indice_frequence] + ((entete[2] >> 1) & 1)
+
+
+def _taille_id3v2(octets: bytes, position: int) -> int | None:
+    """octets d'une balise id3v2 (en-tête, contenu, pied éventuel) ; None si son en-tête est invalide."""
+    entete = octets[position:position + 10]
+    if len(entete) < 10 or entete[3] not in (2, 3, 4) or any(octet & 0x80 for octet in entete[6:]):
+        return None  # taille « synchsafe » : 7 bits utiles par octet
+    taille = 0
+    for octet in entete[6:]:
+        taille = (taille << 7) | octet
+    return 10 + taille + (10 if entete[3] == 4 and entete[5] & 0x10 else 0)
+
+
+def verifier_mp3(chemin: Path) -> str | None:
+    """None si le fichier est un mp3 structurellement valide, sinon la raison ; lecture seule.
+
+    parcours complet : balises id3v2 au début ou entre deux morceaux concaténés, trames mpeg
+    couche 3 toutes complètes, balise id3v1 en fin de fichier. le contenu sonore n'est pas jugé.
+    """
+    try:
+        octets = Path(chemin).read_bytes()
+    except FileNotFoundError:
+        return "absent"
+    except OSError as exc:  # dossier, droits
+        return f"illisible : {exc}"
+    if not octets:
+        return "vide"
+    position, trames = 0, 0
+    while position < len(octets):
+        reste = len(octets) - position
+        if octets.startswith(b"ID3", position):
+            taille = _taille_id3v2(octets, position)
+            if taille is None or taille > reste:
+                return f"balise id3 invalide ou tronquée à l'octet {position}"
+            position += taille
+        elif reste == 128 and octets.startswith(b"TAG", position):
+            break  # balise id3v1 : exactement les 128 derniers octets
+        elif reste < 4:
+            return f"trame tronquée à l'octet {position}"
+        else:
+            longueur = _longueur_trame(octets[position:position + 4])
+            if longueur is None:
+                return f"aucune trame mp3 valide à l'octet {position}"
+            if longueur > reste:
+                return f"trame tronquée à l'octet {position}"
+            position += longueur
+            trames += 1
+    return None if trames else "aucune trame audio"
+
+
 async def _audio_edge(communicate) -> bytes:
     """morceaux audio du flux edge, triés comme dans Communicate.save."""
     audio = bytearray()
@@ -142,6 +220,18 @@ class BilanPregeneration:
     gtts: list[str] = field(default_factory=list)
     echecs: dict[str, str] = field(default_factory=dict)  # phrase : type et message de l'erreur
     parts_supprimes: int = 0
+
+
+@dataclass
+class BilanVerification:
+    """lecture hors ligne des textes pré-générés : état global, puis détail par texte et par fichier."""
+    etat: str  # complet, incomplet, invalide ou absent (CODES_DE_SORTIE)
+    phrases: int  # phrases distinctes à lire
+    edge: int  # phrases dont le mp3 edge est valide
+    gtts: int  # phrases dont le mp3 gtts est valide
+    textes_lisibles: list[str] = field(default_factory=list)  # sources lisibles en entier sans réseau
+    textes_incomplets: dict[str, list[str]] = field(default_factory=dict)  # source : phrases sans audio
+    invalides: dict[str, str] = field(default_factory=dict)  # fichier présent mais inutilisable : raison
 
 
 class EdgeTTS:
@@ -211,6 +301,45 @@ class EdgeTTS:
                  len(bilan.deja_en_cache), len(bilan.edge), len(bilan.gtts), len(bilan.echecs),
                  bilan.parts_supprimes)
         return bilan
+
+    def verifier_hors_ligne(self) -> BilanVerification:
+        """état du cache des textes pré-générés ; ni réseau ni moteur, et rien n'est créé ni modifié.
+
+        un texte est lisible si chaque phrase a un mp3 valide en suivant la lecture : edge tant
+        qu'aucune phrase du texte n'est passée à gtts, gtts ensuite. priorité des états : absent
+        (aucun fichier), invalide (un fichier présent est vide ou mal formé), incomplet, complet.
+        """
+        raisons: dict[tuple[str, str], str | None] = {}  # (moteur, phrase) : None si le mp3 est valide
+        lisibles: list[str] = []
+        incomplets: dict[str, list[str]] = {}
+        invalides: dict[str, str] = {}
+        for source, texte in textes_a_pregenerer():
+            sur_gtts, manquantes = False, []
+            for phrase in phrases_a_synthetiser(texte):
+                for moteur in ("edge", "gtts"):
+                    if (moteur, phrase) not in raisons:
+                        fichier = self._fichier(moteur, phrase)
+                        raisons[moteur, phrase] = raison = verifier_mp3(fichier)
+                        if raison not in (None, "absent"):
+                            invalides[str(fichier)] = raison
+                if not sur_gtts and raisons["edge", phrase] is None:
+                    continue
+                if raisons["gtts", phrase] is None:
+                    sur_gtts = True
+                else:
+                    manquantes.append(phrase)
+            if manquantes:
+                incomplets[source] = manquantes
+            else:
+                lisibles.append(source)
+        phrases = {phrase for _, phrase in raisons}
+        if all(raison == "absent" for raison in raisons.values()):
+            etat = "absent"
+        else:
+            etat = "invalide" if invalides else "incomplet" if incomplets else "complet"
+        return BilanVerification(etat, len(phrases), sum(raisons["edge", p] is None for p in phrases),
+                                 sum(raisons["gtts", p] is None for p in phrases), lisibles, incomplets,
+                                 invalides)
 
     def _produire(self, phrase: str, sur_gtts: threading.Event) -> tuple[str, str]:
         """(chemin du mp3, moteur) : cache edge, edge, puis cache gtts, gtts ; erreur de gtts : remonte."""
@@ -355,3 +484,42 @@ class EdgeTTS:
         if not octets:  # gtts rend 0 octet sans erreur si la réponse ne contient pas d'audio
             raise RuntimeError(f"gtts n'a rendu aucun audio pour : {phrase!r}")
         return octets
+
+
+# ---- ligne de commande ----------------------------------------------------------------
+
+def _afficher_verification(bilan: BilanVerification) -> None:
+    total = len(bilan.textes_lisibles) + len(bilan.textes_incomplets)
+    print(f"textes lisibles hors ligne : {len(bilan.textes_lisibles)}/{total}")
+    print(f"phrases : {bilan.phrases}, mp3 edge valides : {bilan.edge}, mp3 gtts valides : {bilan.gtts}")
+    for fichier, raison in bilan.invalides.items():
+        print(f"  fichier invalide, laissé en place : {fichier} : {raison}")
+    if bilan.etat != "absent":  # absent : toutes les phrases manquent, la liste n'apprend rien
+        for source, phrases in bilan.textes_incomplets.items():
+            print(f"  {source} incomplet, sans audio lisible : " + " | ".join(f"« {p} »" for p in phrases))
+    libelle = "complet et valide" if bilan.etat == "complet" else bilan.etat
+    print(f"état : {libelle} (code {CODES_DE_SORTIE[bilan.etat]})")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """pré-génère et/ou vérifie le cache de TTS_CACHE_DIR ; rend le code de sortie de la vérification."""
+    analyseur = argparse.ArgumentParser(prog="python -m faq_assistant.tts",
+                                        description="cache audio des réponses faq et des messages système")
+    commande = analyseur.add_mutually_exclusive_group(required=True)
+    commande.add_argument("--pregenerer", action="store_true", help="prépare le cache puis le vérifie")
+    commande.add_argument("--verifier", action="store_true", help="vérifie le cache sans réseau ni écriture")
+    options = analyseur.parse_args(argv)
+    logging.basicConfig(format="%(levelname)s %(message)s")  # avertissements : échecs de la pré-génération
+    moteur = EdgeTTS()
+    print(f"cache tts : {moteur.cache_dir}")
+    if options.pregenerer:
+        bilan = moteur.pregenerer()
+        print(f"pré-génération : {len(bilan.deja_en_cache)} déjà en cache, {len(bilan.edge)} edge, "
+              f"{len(bilan.gtts)} gtts, {len(bilan.echecs)} échecs, {bilan.parts_supprimes} .part supprimés")
+    verification = moteur.verifier_hors_ligne()
+    _afficher_verification(verification)
+    return CODES_DE_SORTIE[verification.etat]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

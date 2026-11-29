@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+import socket
+import subprocess
 import sys
 import textwrap
 import threading
@@ -979,3 +981,315 @@ def test_nettoyage_part_impossible_a_supprimer_laisse_en_place_sans_erreur(monke
 def test_nettoyage_sans_dossier_de_cache_ne_cree_rien(tmp_path):
     absent = tmp_path / "absent"
     assert EdgeTTS(cache_dir=absent)._nettoyer_parts() == 0 and not absent.exists()
+
+
+# ---- structure des mp3 -----------------------------------------------------------
+
+def trame(entete_hex, longueur):
+    """trame construite d'après la norme mpeg : 4 octets d'en-tête puis des données nulles."""
+    return bytes.fromhex(entete_hex) + bytes(longueur - 4)
+
+
+TRAME_EDGE = trame("FFF364C4", 144)  # mpeg-2 couche 3, 48 kbit/s, 24 khz : 72 * 48000 // 24000
+TRAME_EDGE_REMPLIE = trame("FFF366C4", 145)  # même format avec l'octet de remplissage
+TRAME_GTTS = trame("FFF344C4", 96)  # mpeg-2 couche 3, 32 kbit/s, 24 khz (vrai format gtts à confirmer)
+TRAME_MPEG1 = trame("FFFB9064", 417)  # mpeg-1 couche 3, 128 kbit/s, 44,1 khz : 144 * 128000 // 44100
+TRAME_MPEG25 = trame("FFE318C4", 72)  # mpeg-2.5 couche 3, 8 kbit/s, 8 khz
+ID3V1 = b"TAG" + bytes(125)
+
+
+def id3v2(contenu=300, version=4, pied=False):
+    """balise id3v2 de `contenu` octets ; taille « synchsafe », pied (3DI) en id3v2.4 seulement."""
+    entete = bytes([version, 0, 0x10 if pied else 0]) + bytes((contenu >> d) & 0x7F for d in (21, 14, 7, 0))
+    return b"ID3" + entete + bytes(contenu) + (b"3DI" + entete if pied else b"")
+
+
+def mp3(octets):
+    """audio des faux moteurs emballé dans des trames au format d'edge ; un audio vide reste vide."""
+    morceaux = [octets[i:i + 140] for i in range(0, len(octets), 140)]
+    return b"".join(bytes.fromhex("FFF364C4") + morceau.ljust(140, b"\0") for morceau in morceaux)
+
+
+@pytest.fixture
+def en_mp3(monkeypatch):
+    """les faux moteurs rendent des trames mp3 valides ; leurs pannes et délais restent inchangés."""
+    audio_edge, audio_gtts = tts._audio_edge, tts._audio_gtts
+
+    async def edge_en_mp3(communicate):
+        return mp3(await audio_edge(communicate))
+
+    monkeypatch.setattr(tts, "_audio_edge", edge_en_mp3)
+    monkeypatch.setattr(tts, "_audio_gtts", lambda moteur, abandon: mp3(audio_gtts(moteur, abandon)))
+
+
+def ecrire(chemin, octets):
+    chemin.write_bytes(octets)
+    return chemin
+
+
+@pytest.mark.parametrize("octets", [
+    TRAME_EDGE * 20,
+    (TRAME_EDGE + TRAME_EDGE_REMPLIE) * 5,
+    TRAME_GTTS,  # une seule trame complète suffit
+    TRAME_MPEG1 * 3,
+    TRAME_MPEG25 * 3,
+    id3v2(version=3) + TRAME_EDGE * 5,
+    id3v2(pied=True) + TRAME_EDGE * 5,
+    TRAME_EDGE * 5 + ID3V1,
+    id3v2() + TRAME_EDGE * 5 + id3v2(contenu=40) + TRAME_GTTS * 5 + ID3V1,  # morceaux concaténés
+], ids=["edge", "remplissage", "une trame", "mpeg-1", "mpeg-2.5", "id3v2.3", "id3v2.4 avec pied",
+        "id3v1 finale", "concatenation"])
+def test_mp3_structurellement_valide(tmp_path, octets):
+    assert tts.verifier_mp3(ecrire(tmp_path / "a.mp3", octets)) is None
+
+
+@pytest.mark.parametrize(("octets", "raison"), [
+    (b"", "vide"),
+    (b"[gtts] Bonjour.", "aucune trame mp3 valide à l'octet 0"),
+    (b"<!DOCTYPE html><html>erreur 429</html>", "aucune trame mp3 valide à l'octet 0"),
+    ((TRAME_EDGE * 5)[:-10], "trame tronquée à l'octet 576"),
+    (TRAME_EDGE * 2 + b"\xff\xf3", "trame tronquée à l'octet 288"),
+    (TRAME_EDGE * 3 + b"fin" + TRAME_EDGE, "aucune trame mp3 valide à l'octet 432"),
+    (id3v2(), "aucune trame audio"),
+    (id3v2()[:50] + TRAME_EDGE, "balise id3 invalide ou tronquée à l'octet 0"),
+    (b"ID3\x04\x00\x00\x00\x00\x00\x80" + bytes(128) + TRAME_EDGE,  # 0x80 lu sans masque : 128 octets
+     "balise id3 invalide ou tronquée à l'octet 0"),
+    (b"ID3\x05\x00\x00\x00\x00\x00\x00" + TRAME_EDGE, "balise id3 invalide ou tronquée à l'octet 0"),
+    (TRAME_EDGE + ID3V1 + TRAME_EDGE, "aucune trame mp3 valide à l'octet 144"),
+    (trame("7FF364C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFEB64C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFF564C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFF764C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFF304C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFF3F4C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFF36CC4", 144), "aucune trame mp3 valide à l'octet 0"),
+], ids=["vide", "texte", "html", "derniere trame tronquee", "en-tete tronque", "octets parasites",
+        "id3 sans audio", "id3 tronquee", "id3 non synchsafe", "id3 version inconnue", "id3v1 au milieu",
+        "sans synchronisation", "version reservee", "couche 2", "couche 1", "debit libre", "debit interdit",
+        "frequence reservee"])
+def test_mp3_invalide_avec_sa_raison(tmp_path, octets, raison):
+    assert tts.verifier_mp3(ecrire(tmp_path / "a.mp3", octets)) == raison
+
+
+def test_mp3_absent_ou_illisible(tmp_path):
+    assert tts.verifier_mp3(tmp_path / "absent.mp3") == "absent"
+    (tmp_path / "dossier.mp3").mkdir()
+    assert tts.verifier_mp3(tmp_path / "dossier.mp3").startswith("illisible : ")
+
+
+# ---- vérification hors ligne du cache ---------------------------------------------
+
+def instantane(dossier):
+    """nom : (taille, date de modification en ns, contenu) de chaque fichier du dossier."""
+    return {f.name: (f.stat().st_size, f.stat().st_mtime_ns, f.read_bytes()) for f in dossier.iterdir()}
+
+
+def bloquer_le_reseau(monkeypatch):
+    def interdit(*args, **kwargs):
+        raise AssertionError("accès réseau interdit")
+
+    for nom in ("socket", "create_connection", "getaddrinfo"):
+        monkeypatch.setattr(socket, nom, interdit)
+
+
+@pytest.mark.parametrize("edge_en_panne", [False, True], ids=["cache edge", "cache gtts"])
+def test_cache_complet_et_valide_apres_la_pregeneration(faux_edge, faux_gtts, en_mp3, tmp_path,
+                                                        edge_en_panne):
+    if edge_en_panne:
+        faux_edge.panne_globale = OSError("réseau indisponible")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    moteur.pregenerer()
+    bilan = moteur.verifier_hors_ligne()
+    assert (bilan.etat, bilan.phrases, bilan.edge, bilan.gtts) == ("complet", 57, 0 if edge_en_panne else 57,
+                                                                   57 if edge_en_panne else 0)
+    assert bilan.textes_lisibles == SOURCES and bilan.textes_incomplets == {} and bilan.invalides == {}
+
+
+def test_phrase_manquante_cache_incomplet(faux_edge, en_mp3, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    moteur.pregenerer()
+    manquante = phrases_de(config.MSG_ERROR)[1]
+    (tmp_path / f"{cle_edge(manquante)}.mp3").unlink()
+    bilan = moteur.verifier_hors_ligne()
+    assert bilan.etat == "incomplet" and bilan.textes_incomplets == {"MSG_ERROR": [manquante]}
+    assert bilan.invalides == {} and len(bilan.textes_lisibles) == 33 and bilan.edge == 56
+
+
+@pytest.mark.parametrize(("octets", "raison"), [
+    (b"", "vide"),
+    ((TRAME_EDGE * 3)[:-1], "trame tronquée à l'octet 288"),
+    (b"<html>", "aucune trame mp3 valide à l'octet 0"),
+], ids=["vide", "tronque", "html"])
+def test_fichier_inutilisable_cache_invalide_meme_s_il_est_aussi_incomplet(faux_edge, en_mp3, tmp_path,
+                                                                           octets, raison):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    moteur.pregenerer()
+    phrases = toutes_les_phrases()
+    abime = ecrire(tmp_path / f"{cle_edge(phrases[0])}.mp3", octets)
+    (tmp_path / f"{cle_edge(phrases[-1])}.mp3").unlink()
+    bilan = moteur.verifier_hors_ligne()
+    assert bilan.etat == "invalide" and bilan.invalides == {str(abime): raison}
+    assert bilan.textes_incomplets == {"Q01": [phrases[0]], "MSG_URGENT": [phrases[-1]]}
+    assert abime.read_bytes() == octets  # signalé, jamais supprimé ni remplacé
+
+
+def test_cache_absent_dossier_inexistant_jamais_cree(tmp_path):
+    dossier = tmp_path / "jamais-cree"
+    bilan = EdgeTTS(cache_dir=dossier).verifier_hors_ligne()
+    assert (bilan.etat, bilan.edge, bilan.gtts, bilan.invalides) == ("absent", 0, 0, {})
+    assert len(bilan.textes_incomplets) == 34 and not dossier.exists()
+
+
+def test_cache_absent_dossier_sans_aucun_de_nos_fichiers(tmp_path):
+    ecrire(tmp_path / "notes.txt", b"x")
+    ecrire(tmp_path / f"{'0' * 64}.mp3", TRAME_EDGE)  # mp3 valide mais d'une autre phrase
+    assert EdgeTTS(cache_dir=tmp_path).verifier_hors_ligne().etat == "absent"
+
+
+@pytest.mark.parametrize(("edge", "gtts", "manquantes"), [
+    (["Deux."], ["Un."], ["Deux."]),  # « Deux. » serait refaite en gtts après « Un. » : introuvable
+    (["Un."], ["Deux."], []),  # edge puis gtts : lisible
+    (["Deux."], ["Un.", "Deux."], []),
+    (["Un.", "Deux."], [], []),
+], ids=["gtts puis edge seul", "edge puis gtts", "gtts complet", "edge complet"])
+def test_verification_fidele_a_la_lecture_une_seule_voix_par_texte(monkeypatch, tmp_path, edge, gtts,
+                                                                    manquantes):
+    monkeypatch.setattr(tts, "textes_a_pregenerer", lambda: [("A", "Un. Deux.")])
+    for phrase in edge:
+        ecrire(tmp_path / f"{cle_edge(phrase)}.mp3", TRAME_EDGE * 3)
+    for phrase in gtts:
+        ecrire(tmp_path / f"{cle_gtts(phrase)}.mp3", TRAME_GTTS * 3)
+    bilan = EdgeTTS(cache_dir=tmp_path).verifier_hors_ligne()
+    assert (bilan.etat, bilan.textes_incomplets) == (("incomplet", {"A": manquantes}) if manquantes
+                                                     else ("complet", {}))
+    sans_aucun_moteur(monkeypatch)  # la lecture réelle hors ligne donne le même verdict
+    lecture = EdgeTTS(cache_dir=tmp_path).synthesize_stream("Un. Deux.")
+    if manquantes:
+        with pytest.raises(ImportError):
+            list(lecture)
+    else:
+        assert len(list(lecture)) == 2
+
+
+def test_verification_sans_reseau_ni_moteur_ne_cree_supprime_ni_modifie_rien(faux_edge, en_mp3, monkeypatch,
+                                                                            tmp_path):
+    EdgeTTS(cache_dir=tmp_path).pregenerer()
+    phrases = toutes_les_phrases()
+    ecrire(tmp_path / f"{cle_edge(phrases[0])}.mp3", b"")
+    ecrire(tmp_path / f"{cle_edge(phrases[1])}.mp3", TRAME_EDGE[:-1])
+    vieillir(ecrire(tmp_path / "orphelin.0f.part", b"x"), 3600)  # la vérification ne nettoie pas
+    avant = instantane(tmp_path)
+    sans_aucun_moteur(monkeypatch)
+    bloquer_le_reseau(monkeypatch)
+    bilan = EdgeTTS(cache_dir=tmp_path).verifier_hors_ligne()
+    assert bilan.etat == "invalide" and len(bilan.invalides) == 2
+    assert instantane(tmp_path) == avant
+
+
+# ---- ligne de commande -----------------------------------------------------------
+
+def commande(argv, capsys):
+    code = tts.main(argv)
+    return code, capsys.readouterr().out
+
+
+def test_commande_verifier_quatre_etats_et_codes_de_sortie(faux_edge, en_mp3, monkeypatch, tmp_path, capsys):
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("TTS_CACHE_DIR", str(cache))
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 4 and "état : absent (code 4)" in sortie and not cache.exists()
+    EdgeTTS(cache_dir=cache).pregenerer()
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 0 and "textes lisibles hors ligne : 34/34" in sortie
+    assert f"cache tts : {cache}" in sortie and "état : complet et valide (code 0)" in sortie
+    phrases = toutes_les_phrases()
+    (cache / f"{cle_edge(phrases[-1])}.mp3").unlink()
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 1 and f"MSG_URGENT incomplet, sans audio lisible : « {phrases[-1]} »" in sortie
+    assert "état : incomplet (code 1)" in sortie
+    abime = ecrire(cache / f"{cle_edge(phrases[0])}.mp3", b"<html>")
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 3 and f"{abime} : aucune trame mp3 valide à l'octet 0" in sortie
+    assert "état : invalide (code 3)" in sortie and abime.read_bytes() == b"<html>"
+
+
+def test_commande_pregenerer_puis_verifier(faux_edge, en_mp3, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path))
+    code, sortie = commande(["--pregenerer"], capsys)
+    assert code == 0 and "pré-génération : 0 déjà en cache, 57 edge, 0 gtts, 0 échecs" in sortie
+    assert "état : complet et valide (code 0)" in sortie
+    code, sortie = commande(["--pregenerer"], capsys)
+    assert code == 0 and "pré-génération : 57 déjà en cache, 0 edge" in sortie
+
+
+def test_commande_pregenerer_echec_partiel_incomplet_et_panne_totale_absent(faux_edge, faux_gtts, en_mp3,
+                                                                           monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path / "partiel"))
+    faux_edge.pannes[toutes_les_phrases()[0]] = KeyError("data")
+    code, sortie = commande(["--pregenerer"], capsys)
+    assert code == 1 and "56 edge, 0 gtts, 1 échecs" in sortie and "état : incomplet (code 1)" in sortie
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path / "hors-ligne"))
+    faux_edge.panne_globale = OSError("réseau indisponible")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("Failed to connect")
+    code, sortie = commande(["--pregenerer"], capsys)
+    assert code == 4 and "57 échecs" in sortie and "état : absent (code 4)" in sortie
+
+
+@pytest.mark.parametrize("argv", [[], ["--pregenerer", "--verifier"], ["--cache-dir", "x"]],
+                         ids=["sans option", "deux options", "option inconnue"])
+def test_commande_erreur_d_usage_code_2(argv, capsys):
+    with pytest.raises(SystemExit) as sortie:
+        tts.main(argv)
+    assert sortie.value.code == 2
+
+
+def test_commande_python_m_reelle(tmp_path):
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), TTS_CACHE_DIR=str(tmp_path / "cache"),
+               PYTHONIOENCODING="utf-8")
+    resultat = subprocess.run([sys.executable, "-m", "faq_assistant.tts", "--verifier"], cwd=ROOT, env=env,
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert resultat.returncode == 4 and "état : absent (code 4)" in resultat.stdout
+    assert not (tmp_path / "cache").exists()
+
+
+# ---- pipeline réel hors ligne ----------------------------------------------------
+
+class _ASRFixe:
+    def __init__(self, texte="question sur le compteur woyofal", erreur=None):
+        self.texte, self.erreur = texte, erreur
+
+    def transcribe(self, audio_path):
+        if self.erreur is not None:
+            raise self.erreur
+        return Transcript(text=self.texte, duration_s=2.0 if self.texte else 0.0)
+
+
+class _RechercheFixe:
+    def __init__(self, match=None):
+        self.match = match
+
+    def search(self, query, k=3):
+        return self.match
+
+
+def test_pipeline_reel_hors_ligne_lit_les_30_reponses_et_les_4_messages_depuis_le_cache(faux_edge, en_mp3,
+                                                                                       monkeypatch, tmp_path):
+    EdgeTTS(cache_dir=tmp_path).pregenerer()
+    sans_aucun_moteur(monkeypatch)
+    bloquer_le_reseau(monkeypatch)
+    lecteur = EdgeTTS(cache_dir=tmp_path)
+    scenarios = [(_ASRFixe(), _RechercheFixe(Match(source, "?", texte, 0.95)), texte)
+                 for source, texte in tts.textes_a_pregenerer()[:30]]
+    urgence = "il y a un fil électrique tombé devant chez moi"
+    scenarios += [(_ASRFixe(""), _RechercheFixe(), config.MSG_NO_SPEECH),
+                  (_ASRFixe(urgence), _RechercheFixe(), config.MSG_URGENT),
+                  (_ASRFixe(), _RechercheFixe(Match("Q01", "?", "sans rapport", 0.2)), config.MSG_UNKNOWN),
+                  (_ASRFixe(erreur=RuntimeError("micro débranché")), _RechercheFixe(), config.MSG_ERROR)]
+    for asr, recherche, attendu in scenarios:
+        flux = list(Pipeline(asr, recherche, lecteur).run_stream("note.ogg"))
+        assert flux[-1][1].text == attendu
+        assert [c for c, _ in flux if c is not None] == [str(tmp_path / f"{cle_edge(p)}.mp3")
+                                                         for p in phrases_de(attendu)]
+    jamais = Match("Q99", "?", "Réponse jamais pré-générée.", 0.95)  # hors cache : texte seul
+    flux = list(Pipeline(_ASRFixe(), _RechercheFixe(jamais), lecteur).run_stream("note.ogg"))
+    assert all(c is None for c, _ in flux) and flux[-1][1].text == jamais.answer
