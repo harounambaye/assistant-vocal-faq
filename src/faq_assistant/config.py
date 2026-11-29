@@ -25,7 +25,8 @@ class Settings:
 
     # Recherche (Fatou)
     embed_model: str = os.getenv("EMBED_MODEL", "intfloat/multilingual-e5-small")
-    unknown_threshold: float = float(os.getenv("UNKNOWN_THRESHOLD", "0.80"))  # à régler sur dev
+    # Gelé à la porte G3 : valeur de la mesure finale (eval/resultats_test.md). Ne plus modifier.
+    unknown_threshold: float = float(os.getenv("UNKNOWN_THRESHOLD", "0.64"))
     ambiguity_margin: float = 0.02     # top1 - top2 < marge => demander de préciser
 
     # LLM (Harouna) — optionnel, jamais bloquant
