@@ -108,16 +108,17 @@ def _quiet_wav(seconds: float = 1.0, rate: int = 16000) -> str:
     return str(path)
 
 
-def warm_up(pipelines: dict[bool, Pipeline], llm_ok: bool) -> dict[str, str]:
+def warm_up(pipelines: dict[bool, Pipeline], llm_ok: bool, question: str) -> dict[str, str]:
     """Requêtes factices au démarrage : la 1re vraie question n'attend pas le chargement des modèles.
 
+    `question` : une question de la FAQ mot pour mot, pour passer le seuil et réveiller aussi le LLM.
     Ne lève jamais d'exception : un module absent ou en panne n'empêche pas l'app de démarrer.
     """
     import time
 
     report = {}
     for name, run in [("texte (recherche, LLM, TTS)",
-                       lambda: pipelines[llm_ok].run_text_stream("comment recharger mon compteur woyofal")),
+                       lambda: pipelines[llm_ok].run_text_stream(question)),
                       ("audio (ASR)", lambda: pipelines[False].run_stream(_quiet_wav()))]:
         t0 = time.perf_counter()
         try:
@@ -181,9 +182,10 @@ def main() -> None:
     args = ap.parse_args()
     pipelines, llm_ok = build_pipelines()
     print("LLM :", "actif" if llm_ok else "inactif (réponses FAQ brutes)")
-    for step, result in warm_up(pipelines, llm_ok).items():
+    questions = load_questions()
+    for step, result in warm_up(pipelines, llm_ok, next(iter(questions.values()))).items():
         print(f"Préchauffage {step} : {result}")
-    build_demo(pipelines, llm_ok, load_questions()).queue().launch(share=args.share)
+    build_demo(pipelines, llm_ok, questions).queue().launch(share=args.share)
 
 
 if __name__ == "__main__":

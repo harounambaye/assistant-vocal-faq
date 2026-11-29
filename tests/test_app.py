@@ -89,6 +89,6 @@ def test_warm_up_never_blocks_startup():
     from faq_assistant.pipeline import Pipeline
 
     p = Pipeline(_BrokenASR(), _FakeRetriever(), _FakeTTS())
-    report = warm_up({False: p, True: p}, llm_ok=False)
+    report = warm_up({False: p, True: p}, llm_ok=False, question=QUESTIONS["Q05"])
     assert report["texte (recherche, LLM, TTS)"].startswith("ok")
     assert report["audio (ASR)"].startswith("error")  # signalé, sans plantage
