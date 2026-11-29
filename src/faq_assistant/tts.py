@@ -23,7 +23,12 @@ Choix retenus :
 7. cache disque : clé sha-256 de (moteur, voix, débit, phrase normalisée), dossier .cache/tts
    (déjà ignoré par git) ou TTS_CACHE_DIR. les moteurs rendent des octets en mémoire ; seul le
    fil appelant écrit, dans un fichier temporaire puis par renommage atomique.
-À venir : pré-génération des 30 réponses et des 4 messages (MT3.3).
+8. pré-génération (EdgeTTS.pregenerer, lancée à la demande) : les 30 réponses de la faq, telles que
+   retrieval les rend au pipeline, et les 4 messages système. chaque texte suit le chemin de la
+   lecture (mêmes phrases, mêmes clés ; cache edge, edge, cache gtts, gtts ; une seule voix par
+   texte), une phrase à la fois. un échec reste limité à sa phrase et figure au bilan. les .part
+   de plus de AGE_MIN_PART_S, laissés par un processus tué en pleine écriture, sont supprimés.
+À venir : vérification hors ligne et ligne de commande (MT3.3b), lancement automatique (MT3.3c).
 """
 from __future__ import annotations
 
@@ -39,11 +44,12 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 
-from .config import ROOT, SETTINGS
+from .config import MSG_ERROR, MSG_NO_SPEECH, MSG_UNKNOWN, MSG_URGENT, ROOT, SETTINGS
 from .text_norm import normalize_for_tts
 
 log = logging.getLogger(__name__)
@@ -56,6 +62,9 @@ PHRASES_EN_AVANCE = 2  # synthétisées en parallèle : la phrase rendue et la s
 LANGUE_GTTS = "fr"
 DOSSIER_CACHE_DEFAUT = ROOT / ".cache" / "tts"
 FIN_DE_PHRASE = re.compile(r"(?<=[.!?…])\s+")
+AGE_MIN_PART_S = 60.0  # un .part plus ancien est orphelin : l'écriture d'un mp3 en mémoire dure des ms
+MESSAGES_SYSTEME = {"MSG_ERROR": MSG_ERROR, "MSG_NO_SPEECH": MSG_NO_SPEECH,
+                    "MSG_UNKNOWN": MSG_UNKNOWN, "MSG_URGENT": MSG_URGENT}  # envoyés au tts par pipeline.py
 
 
 class EdgeIndisponible(RuntimeError):
@@ -74,6 +83,17 @@ class SyntheseInterrompue(RuntimeError):
 def decouper_en_phrases(texte: str) -> list[str]:
     """phrases non vides, coupées après . ! ? ou … suivis d'un blanc ; ponctuation conservée."""
     return [phrase for phrase in (p.strip() for p in FIN_DE_PHRASE.split(texte)) if phrase]
+
+
+def phrases_a_synthetiser(texte: str) -> list[str]:
+    """phrases lues pour un texte affiché : normalisées puis découpées (lecture et pré-génération)."""
+    return decouper_en_phrases(normalize_for_tts(texte))
+
+
+def textes_a_pregenerer() -> list[tuple[str, str]]:
+    """(source, texte) : chaque réponse de la faq telle que retrieval la rend, puis les messages système."""
+    faq = json.loads(SETTINGS.faq_path.read_text(encoding="utf-8"))["faq"]  # comme retrieval.py
+    return [(fiche["id"], fiche["reponse"]) for fiche in faq] + list(MESSAGES_SYSTEME.items())
 
 
 def cle_de_cache(moteur: str, voix: str, debit: str, phrase: str) -> str:
@@ -114,6 +134,16 @@ def _audio_gtts(moteur, abandon: threading.Event) -> bytes:
         flux.close()
 
 
+@dataclass
+class BilanPregeneration:
+    """issue de chaque phrase normalisée ; une phrase en échec n'a reçu aucun audio pendant ce passage."""
+    deja_en_cache: list[str] = field(default_factory=list)
+    edge: list[str] = field(default_factory=list)
+    gtts: list[str] = field(default_factory=list)
+    echecs: dict[str, str] = field(default_factory=dict)  # phrase : type et message de l'erreur
+    parts_supprimes: int = 0
+
+
 class EdgeTTS:
     def __init__(self, voice: str | None = None, rate: str | None = None,
                  cache_dir: str | Path | None = None):
@@ -126,7 +156,7 @@ class EdgeTTS:
         self._places = threading.BoundedSemaphore(MAX_FILS_SYNTHESE)
 
     def synthesize_stream(self, text: str) -> Iterator[str]:
-        phrases = iter(decouper_en_phrases(normalize_for_tts(text)))
+        phrases = iter(phrases_a_synthetiser(text))
         sur_gtts = threading.Event()  # posé dès qu'une phrase rendue vient de gtts
         preparation = ThreadPoolExecutor(max_workers=PHRASES_EN_AVANCE, thread_name_prefix="tts")
 
@@ -148,10 +178,44 @@ class EdgeTTS:
             # erreur ou lecture interrompue : on n'attend pas les phrases restantes
             preparation.shutdown(wait=False, cancel_futures=True)
 
+    def pregenerer(self) -> BilanPregeneration:
+        """met en cache les phrases des réponses de la faq et des messages système.
+
+        une phrase à la fois, par _produire comme à la lecture : le cache existant est réutilisé et
+        une réponse passée à gtts y reste (sur_gtts par texte). une erreur, même inattendue, reste
+        limitée à sa phrase : journalisée et portée au bilan, jamais relevée.
+        """
+        bilan = BilanPregeneration(parts_supprimes=self._nettoyer_parts())
+        vues: set[tuple[str, bool]] = set()  # phrase commune à deux textes : une fois par voix
+        for _, texte in textes_a_pregenerer():
+            sur_gtts = threading.Event()
+            for phrase in phrases_a_synthetiser(texte):
+                if (phrase, sur_gtts.is_set()) in vues:
+                    continue
+                vues.add((phrase, sur_gtts.is_set()))
+                deja = {moteur: en_cache(self._fichier(moteur, phrase)) for moteur in ("edge", "gtts")}
+                try:
+                    _, moteur = self._produire(phrase, sur_gtts)
+                except Exception as exc:
+                    bilan.echecs[phrase] = f"{type(exc).__name__}: {exc}"
+                    log.warning("pré-génération, échec pour %r : %s", phrase, bilan.echecs[phrase])
+                    log.debug("trace de l'échec", exc_info=True)
+                    continue
+                if moteur == "gtts":
+                    sur_gtts.set()
+                if deja[moteur]:
+                    bilan.deja_en_cache.append(phrase)
+                else:
+                    (bilan.edge if moteur == "edge" else bilan.gtts).append(phrase)
+        log.info("pré-génération : %d déjà en cache, %d edge, %d gtts, %d échecs, %d .part supprimés",
+                 len(bilan.deja_en_cache), len(bilan.edge), len(bilan.gtts), len(bilan.echecs),
+                 bilan.parts_supprimes)
+        return bilan
+
     def _produire(self, phrase: str, sur_gtts: threading.Event) -> tuple[str, str]:
         """(chemin du mp3, moteur) : cache edge, edge, puis cache gtts, gtts ; erreur de gtts : remonte."""
         if not sur_gtts.is_set():
-            cible = self._fichier("edge", self.voice, self.rate, phrase)
+            cible = self._fichier("edge", phrase)
             if en_cache(cible):  # même disjoncteur ouvert : garantie hors ligne
                 return str(cible), "edge"
             if self._edge_autorise():
@@ -165,12 +229,14 @@ class EdgeTTS:
                         log.warning("edge indisponible, gtts pendant %.0f s : %s", PAUSE_EDGE_S, exc)
                     else:
                         log.debug("edge indisponible, disjoncteur déjà ouvert : %s", exc)
-        cible = self._fichier("gtts", LANGUE_GTTS, "", phrase)
+        cible = self._fichier("gtts", phrase)
         if not en_cache(cible):
             self._ecrire(cible, self._synthetiser_gtts(phrase))
         return str(cible), "gtts"
 
-    def _fichier(self, moteur: str, voix: str, debit: str, phrase: str) -> Path:
+    def _fichier(self, moteur: str, phrase: str) -> Path:
+        """mp3 de la phrase pour ce moteur ; seule source des clés, à la lecture et en pré-génération."""
+        voix, debit = (self.voice, self.rate) if moteur == "edge" else (LANGUE_GTTS, "")
         return self.cache_dir / f"{cle_de_cache(moteur, voix, debit, phrase)}.mp3"
 
     def _ecrire(self, cible: Path, octets: bytes) -> None:
@@ -182,6 +248,19 @@ class EdgeTTS:
             os.replace(temporaire, cible)
         finally:
             temporaire.unlink(missing_ok=True)
+
+    def _nettoyer_parts(self) -> int:
+        """supprime les .part de plus de AGE_MIN_PART_S ; un récent (écriture en cours) reste intact."""
+        limite = time() - AGE_MIN_PART_S
+        supprimes = 0
+        for fichier in self.cache_dir.glob("*.part"):  # dossier absent : rien, et rien n'est créé
+            try:
+                if fichier.is_file() and fichier.stat().st_mtime < limite:
+                    fichier.unlink()
+                    supprimes += 1
+            except OSError as exc:  # disparu entre-temps, ou encore ouvert par un autre processus
+                log.debug("fichier temporaire laissé en place %s : %s", fichier, exc)
+        return supprimes
 
     # ---- disjoncteur : le verrou n'est jamais tenu pendant une synthèse ----------------
 
