@@ -2,8 +2,8 @@
 
 | Fichier | Rôle |
 |---|---|
-| `awa.svg` | Awa, conseillère dessinée (personnage original). Chaque partie animée a un `id` (`awa-head`, `awa-ear`, `awa-hand`, `awa-mouth-shape`…). |
-| `app.css` | Palette, mise en page, poses des 5 états (`idle`, `listening`, `paused`, `thinking`, `speaking`). |
+| `fatou.svg` | Fatou, conseillère dessinée (personnage original, voilée). Chaque partie animée a un `id` (`fatou-head`, `fatou-ear-glow`, `fatou-hand`, `fatou-mouth-shape`…). |
+| `app.css` | Palette Senelec (dégradé violet → orange) et Woyofal (rouge, bleu), mise en page, poses des 5 états (`idle`, `listening`, `paused`, `thinking`, `speaking`). |
 | `app.js` | Passe d'un état à l'autre (`window.woyofal.set`), bouton Pause, mouvement des lèvres calé sur la voix de synthèse. |
 
 ## Logo officiel
@@ -18,5 +18,13 @@ assets/logo-senelec-woyofal.jpg
 ```
 
 Sans fichier, un logotype neutre (éclair + « Senelec WOYOFAL » en texte) s'affiche à la place.
-On ne redessine pas le logo de Senelec : on utilise le fichier officiel, tel quel, ou rien.
-Hauteur affichée : 52 px. Un PNG à fond transparent d'au moins 200 px de haut rend le mieux.
+On ne redessine pas le logo de Senelec : on part du fichier officiel, ou rien.
+Hauteur affichée : 64 px.
+
+Le logo actuel vient d'une capture vidéo (fond gris, flou) : `logo-senelec-woyofal-source.png`.
+`scripts/clean_logo.py` en tire `logo-senelec-woyofal.png` : fond et trait gris retirés,
+agrandi puis plus net, recadré, 200 px de haut. Pour un nouveau fichier source :
+
+```
+python scripts/clean_logo.py assets/logo-senelec-woyofal-source.png assets/logo-senelec-woyofal.png
+```
