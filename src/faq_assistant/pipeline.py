@@ -76,6 +76,9 @@ class Pipeline:
             transcript = transcribe()
             timings.asr_ms = _ms(t0)
             text, status, match = self.answer_text(transcript, timings)
+        except NotImplementedError as exc:  # module pas encore livré : une ligne suffit
+            log.warning("Module pas encore branché : %s", exc)
+            text, status, match = MSG_ERROR, "error", None
         except Exception:
             log.exception("Échec du pipeline")
             text, status, match = MSG_ERROR, "error", None
@@ -90,6 +93,9 @@ class Pipeline:
                     first = False
                 timings.total_ms = _ms(t_start)
                 yield chunk, reply
+        except NotImplementedError as exc:
+            log.warning("TTS pas encore branché, réponse en texte seulement : %s", exc)
+            yield None, reply
         except Exception:
             log.exception("TTS indisponible : réponse affichée en texte seulement")
             yield None, reply
