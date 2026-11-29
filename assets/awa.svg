@@ -1,0 +1,117 @@
+<svg id="awa" viewBox="0 0 360 420" xmlns="http://www.w3.org/2000/svg" role="img"
+     aria-label="Awa, conseillère virtuelle Woyofal (personnage dessiné)">
+  <defs>
+    <linearGradient id="awa-polo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1A5BC4"/>
+      <stop offset="1" stop-color="#0B3C8C"/>
+    </linearGradient>
+    <linearGradient id="awa-skin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#B57A4E"/>
+      <stop offset="1" stop-color="#9C6440"/>
+    </linearGradient>
+    <clipPath id="awa-mouth-clip">
+      <path id="awa-mouth-clip-path" d="M160 246 Q180 258 200 246 Q180 252 160 246 Z"/>
+    </clipPath>
+  </defs>
+
+  <ellipse class="awa-shadow" cx="180" cy="410" rx="118" ry="9"/>
+
+  <!-- ondes sonores qui entrent dans l'oreille (écoute) -->
+  <g id="awa-waves" fill="none" stroke="#FFB400" stroke-width="5" stroke-linecap="round">
+    <path class="w1" d="M318 182 Q328 202 318 222"/>
+    <path class="w2" d="M332 170 Q348 202 332 234"/>
+    <path class="w3" d="M346 158 Q368 202 346 246"/>
+  </g>
+
+  <g id="awa-figure">
+    <g id="awa-breath">
+      <!-- corps -->
+      <g id="awa-body">
+        <rect x="160" y="258" width="40" height="52" rx="16" fill="#8E5634"/>
+        <path d="M60 470 L66 420 C66 336 108 302 180 302 C252 302 294 336 294 420 L300 470 Z" fill="url(#awa-polo)"/>
+        <path d="M146 303 L180 344 L214 303 L200 300 L180 322 L160 300 Z" fill="#FFB400"/>
+        <path d="M168 303 L180 318 L192 303 Z" fill="#8E5634"/>
+        <circle cx="236" cy="360" r="15" fill="#FFB400"/>
+        <path d="M239 348 L229 362 L236 362 L232 373 L243 357 L236 357 Z" fill="#0B3C8C"/>
+      </g>
+
+      <!-- bras levé vers l'oreille (écoute) -->
+      <g id="awa-arm" fill="none" stroke-linecap="round">
+        <path d="M252 322 Q298 304 314 284" stroke="#0B3C8C" stroke-width="28"/>
+        <path d="M314 284 Q308 250 291 228" stroke="url(#awa-skin)" stroke-width="18"/>
+      </g>
+
+      <!-- tête -->
+      <g id="awa-head">
+        <circle cx="180" cy="86" r="40" fill="#23160F"/>
+        <ellipse cx="180" cy="170" rx="94" ry="90" fill="#23160F"/>
+
+        <!-- main en cornet, derrière l'oreille -->
+        <g id="awa-hand">
+          <ellipse cx="288" cy="204" rx="19" ry="31" fill="#9C6440" transform="rotate(12 288 204)"/>
+          <path d="M281 228 Q296 226 300 212" fill="none" stroke="#7E4A2C" stroke-width="3" stroke-linecap="round"/>
+        </g>
+
+        <ellipse cx="96" cy="198" rx="16" ry="22" fill="#A86B43"/>
+        <ellipse cx="98" cy="199" rx="8" ry="12" fill="#8E5634"/>
+        <circle id="awa-ear-glow" cx="265" cy="198" r="30" fill="none" stroke="#FFB400" stroke-width="5"/>
+        <g id="awa-ear">
+          <ellipse cx="264" cy="198" rx="16" ry="22" fill="#A86B43"/>
+          <ellipse cx="262" cy="199" rx="8" ry="12" fill="#8E5634"/>
+        </g>
+        <!-- doigts posés devant le haut de l'oreille : la main en cornet -->
+        <g id="awa-fingers" fill="none" stroke="#9C6440" stroke-width="8" stroke-linecap="round">
+          <path d="M291 178 Q282 168 270 174"/>
+          <path d="M295 190 Q286 181 275 184"/>
+        </g>
+        <circle cx="97" cy="224" r="4" fill="#FFB400"/>
+        <circle cx="263" cy="224" r="4" fill="#FFB400"/>
+
+        <ellipse cx="180" cy="198" rx="82" ry="92" fill="url(#awa-skin)"/>
+        <path d="M96 186 C92 112 136 86 180 86 C224 86 268 112 264 186
+                 C252 150 222 128 180 130 C138 132 108 150 96 186 Z" fill="#23160F"/>
+
+        <g id="awa-brows" fill="none" stroke="#23160F" stroke-width="6" stroke-linecap="round">
+          <path d="M128 164 Q146 153 164 161"/>
+          <path d="M196 161 Q214 153 232 164"/>
+        </g>
+
+        <g id="awa-eyes">
+          <ellipse cx="146" cy="192" rx="14" ry="15" fill="#FFFFFF"/>
+          <ellipse cx="214" cy="192" rx="14" ry="15" fill="#FFFFFF"/>
+          <g id="awa-pupils">
+            <circle cx="147" cy="194" r="8" fill="#2B1B12"/>
+            <circle cx="215" cy="194" r="8" fill="#2B1B12"/>
+            <circle cx="150" cy="190" r="3" fill="#FFFFFF"/>
+            <circle cx="218" cy="190" r="3" fill="#FFFFFF"/>
+          </g>
+        </g>
+
+        <path d="M177 206 Q181 222 189 219" fill="none" stroke="#7E4A2C" stroke-width="4" stroke-linecap="round"/>
+        <ellipse cx="124" cy="228" rx="14" ry="8" fill="#E07A5F" opacity=".35"/>
+        <ellipse cx="236" cy="228" rx="14" ry="8" fill="#E07A5F" opacity=".35"/>
+
+        <!-- bouche : la forme est recalculée à chaque image par assets/app.js -->
+        <g id="awa-mouth">
+          <path id="awa-mouth-shape" d="M160 246 Q180 258 200 246 Q180 252 160 246 Z" fill="#4A1414"/>
+          <g clip-path="url(#awa-mouth-clip)">
+            <rect x="150" y="236" width="60" height="12" fill="#FFFFFF"/>
+            <ellipse id="awa-tongue" cx="180" cy="266" rx="13" ry="8" fill="#E2726B"/>
+          </g>
+          <path id="awa-lips" d="M160 246 Q180 258 200 246 Q180 252 160 246 Z"
+                fill="none" stroke="#7B3A2C" stroke-width="3" stroke-linejoin="round"/>
+        </g>
+      </g>
+    </g>
+  </g>
+
+  <!-- bulle de pensée (réflexion) -->
+  <g id="awa-think">
+    <circle cx="274" cy="96" r="6" fill="#FFFFFF"/>
+    <circle cx="292" cy="76" r="9" fill="#FFFFFF"/>
+    <ellipse cx="318" cy="46" rx="34" ry="22" fill="#FFFFFF"/>
+    <circle class="d1" cx="304" cy="46" r="4.5" fill="#0B3C8C"/>
+    <circle class="d2" cx="318" cy="46" r="4.5" fill="#0B3C8C"/>
+    <circle class="d3" cx="332" cy="46" r="4.5" fill="#0B3C8C"/>
+  </g>
+</svg>
