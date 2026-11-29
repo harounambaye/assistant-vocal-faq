@@ -23,15 +23,17 @@ Choix retenus :
 7. cache disque : clé sha-256 de (moteur, voix, débit, phrase normalisée), dossier .cache/tts
    (déjà ignoré par git) ou TTS_CACHE_DIR. les moteurs rendent des octets en mémoire ; seul le
    fil appelant écrit, dans un fichier temporaire puis par renommage atomique.
-8. pré-génération (EdgeTTS.pregenerer, lancée à la demande) : les 30 réponses de la faq, telles que
-   retrieval les rend au pipeline, et les 4 messages système. chaque texte suit le chemin de la
-   lecture (mêmes phrases, mêmes clés ; cache edge, edge, cache gtts, gtts ; une seule voix par
-   texte), une phrase à la fois. un échec reste limité à sa phrase et figure au bilan. les .part
-   de plus de AGE_MIN_PART_S, laissés par un processus tué en pleine écriture, sont supprimés.
+8. pré-génération (EdgeTTS.pregenerer) : les 30 réponses de la faq, telles que retrieval les rend
+   au pipeline, et les 4 messages système. chaque texte suit le chemin de la lecture (mêmes
+   phrases, mêmes clés ; cache edge, edge, cache gtts, gtts ; une seule voix par texte), une
+   phrase à la fois. un échec reste limité à sa phrase et figure au bilan. les .part de plus de
+   AGE_MIN_PART_S, laissés par un processus tué en pleine écriture, sont supprimés.
+   lancement : à la demande (ligne de commande), ou automatiquement dans un fil démon, une seule
+   fois par instance, dès qu'une réponse a été lue jusqu'au bout sans erreur ni interruption ; la
+   réponse n'attend jamais ce fil. TTS_PREGENERATION=0 désactive ce lancement automatique.
 9. vérification hors ligne (EdgeTTS.verifier_hors_ligne) : lecture seule, sans réseau ni moteur.
    chaque mp3 est parcouru trame par trame (verifier_mp3) ; la structure est vérifiée, pas le son.
    un fichier invalide est signalé, jamais supprimé, remplacé ni réparé.
-À venir : lancement automatique (MT3.3c).
 
 Ligne de commande, depuis la racine du dépôt (le paquet n'est pas installé : src dans PYTHONPATH) :
     PowerShell : $env:PYTHONPATH = "src"; python -m faq_assistant.tts --verifier
@@ -244,6 +246,9 @@ class EdgeTTS:
         self._verrou_disjoncteur = threading.Lock()
         self._edge_coupe_jusqu_a = 0.0  # heure (monotonic) avant laquelle edge n'est pas réessayé
         self._places = threading.BoundedSemaphore(MAX_FILS_SYNTHESE)
+        self._pregeneration_auto = os.getenv("TTS_PREGENERATION", "1").strip() != "0"
+        self._verrou_pregeneration = threading.Lock()
+        self._fil_pregeneration: threading.Thread | None = None  # créé une seule fois par instance
 
     def synthesize_stream(self, text: str) -> Iterator[str]:
         phrases = iter(phrases_a_synthetiser(text))
@@ -264,9 +269,32 @@ class EdgeTTS:
                     chemin, moteur = self._produire(phrase, sur_gtts)
                 en_cours.extend(lancer(p) for p in islice(phrases, 1))
                 yield chemin
+            self._lancer_pregeneration_auto()  # atteint seulement si la réponse a été lue jusqu'au bout
         finally:
             # erreur ou lecture interrompue : on n'attend pas les phrases restantes
             preparation.shutdown(wait=False, cancel_futures=True)
+
+    def _lancer_pregeneration_auto(self) -> None:
+        """pregenerer() dans un fil démon, une fois par instance, jamais attendu ; ne lève jamais."""
+        if not self._pregeneration_auto:
+            return
+        with self._verrou_pregeneration:
+            if self._fil_pregeneration is not None:  # déjà lancée, même si elle a échoué
+                return
+            self._fil_pregeneration = threading.Thread(target=self._pregenerer_en_arriere_plan,
+                                                       name="tts-pregeneration", daemon=True)
+            try:
+                self._fil_pregeneration.start()
+            except Exception as exc:  # plus de fil possible, interpréteur en arrêt : la réponse est intacte
+                log.warning("pré-génération automatique non lancée : %s", exc)
+                return
+        log.info("pré-génération automatique lancée en arrière-plan")
+
+    def _pregenerer_en_arriere_plan(self) -> None:
+        try:
+            self.pregenerer()
+        except Exception:  # faq illisible ou bug : journalisée avec sa trace, jamais relevée
+            log.exception("pré-génération automatique interrompue")
 
     def pregenerer(self) -> BilanPregeneration:
         """met en cache les phrases des réponses de la faq et des messages système.

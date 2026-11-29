@@ -26,6 +26,12 @@ from faq_assistant.tts import CapaciteTTSIndisponible, EdgeTTS, cle_de_cache, de
 from faq_assistant.types import Match, Transcript
 
 
+@pytest.fixture(autouse=True)
+def sans_pregeneration_auto(monkeypatch):
+    """aucune pré-génération automatique en arrière-plan, sauf dans les tests qui la réactivent."""
+    monkeypatch.setenv("TTS_PREGENERATION", "0")
+
+
 @pytest.fixture
 def faux_edge(monkeypatch):
     """remplace edge_tts et aiohttp ; enregistre les appels ; délais, pannes et blocages par phrase."""
@@ -1293,3 +1299,174 @@ def test_pipeline_reel_hors_ligne_lit_les_30_reponses_et_les_4_messages_depuis_l
     jamais = Match("Q99", "?", "Réponse jamais pré-générée.", 0.95)  # hors cache : texte seul
     flux = list(Pipeline(_ASRFixe(), _RechercheFixe(jamais), lecteur).run_stream("note.ogg"))
     assert all(c is None for c, _ in flux) and flux[-1][1].text == jamais.answer
+
+
+# ---- pré-génération automatique en arrière-plan ----------------------------------
+
+@pytest.fixture
+def espion_pregeneration(monkeypatch):
+    """pré-génération automatique réactivée ; pregenerer() remplacé par un espion qui bloque ou lève."""
+    monkeypatch.delenv("TTS_PREGENERATION")
+    etat = SimpleNamespace(appels=[], debut=threading.Event(), liberer=threading.Event(), bloquer=False,
+                           erreur=None)
+
+    def espion(moteur):
+        etat.appels.append(threading.current_thread().name)
+        etat.debut.set()
+        if etat.bloquer:
+            assert etat.liberer.wait(5), "pré-génération jamais libérée"
+        if etat.erreur is not None:
+            raise etat.erreur
+        return tts.BilanPregeneration()
+
+    monkeypatch.setattr(EdgeTTS, "pregenerer", espion)
+    return etat
+
+
+def attendre_la_pregeneration(moteur):
+    moteur._fil_pregeneration.join(5)
+    assert not moteur._fil_pregeneration.is_alive()
+
+
+@pytest.mark.parametrize(("valeur", "lancee"), [(None, True), ("1", True), ("0", False), (" 0 ", False)],
+                         ids=["absente", "1", "0", "0 avec espaces"])
+def test_pregeneration_auto_active_par_defaut_et_desactivee_par_0(faux_edge, espion_pregeneration,
+                                                                  monkeypatch, tmp_path, valeur, lancee):
+    if valeur is not None:
+        monkeypatch.setenv("TTS_PREGENERATION", valeur)
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    for texte in ("Un.", "Deux.", "Trois."):
+        assert contenus(moteur.synthesize_stream(texte)) == [texte]
+    if lancee:
+        attendre_la_pregeneration(moteur)
+        assert espion_pregeneration.appels == ["tts-pregeneration"] and moteur._fil_pregeneration.daemon
+    else:
+        assert espion_pregeneration.appels == [] and moteur._fil_pregeneration is None
+
+
+def test_constructeur_ne_lance_rien(espion_pregeneration, monkeypatch, tmp_path):
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path / "cache"))
+    avant = threading.enumerate()
+    moteur = EdgeTTS()
+    assert moteur._fil_pregeneration is None and fils_nouveaux("tts-pregeneration", avant) == []
+    assert espion_pregeneration.appels == [] and not (tmp_path / "cache").exists()
+
+
+def test_lancement_seulement_apres_la_fin_normale_de_la_reponse(faux_edge, espion_pregeneration, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    flux = moteur.synthesize_stream("Un. Deux.")
+    next(flux)
+    next(flux)  # dernier mp3 rendu, mais la réponse n'est pas encore lue jusqu'au bout
+    assert moteur._fil_pregeneration is None
+    assert next(flux, None) is None  # fin normale du générateur
+    attendre_la_pregeneration(moteur)
+    assert espion_pregeneration.appels == ["tts-pregeneration"]
+
+
+def test_la_reponse_n_attend_pas_la_pregeneration(faux_edge, espion_pregeneration, tmp_path):
+    espion_pregeneration.bloquer = True
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    assert contenus(moteur.synthesize_stream("Un. Deux.")) == ["Un.", "Deux."]  # rendue, espion encore bloqué
+    assert espion_pregeneration.debut.wait(2) and moteur._fil_pregeneration.is_alive()
+    espion_pregeneration.liberer.set()
+    attendre_la_pregeneration(moteur)
+
+
+def test_reponse_interrompue_aucun_lancement_la_suivante_complete_lance(faux_edge, espion_pregeneration,
+                                                                         tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    flux = moteur.synthesize_stream("Un. Deux.")
+    next(flux)
+    flux.close()  # lecture arrêtée avant la fin
+    flux = moteur.synthesize_stream("Trois.")
+    next(flux)
+    flux.close()  # tous les mp3 rendus, mais générateur fermé sans fin normale
+    assert moteur._fil_pregeneration is None and espion_pregeneration.appels == []
+    list(moteur.synthesize_stream("Quatre."))  # première réponse lue jusqu'au bout
+    attendre_la_pregeneration(moteur)
+    assert espion_pregeneration.appels == ["tts-pregeneration"]
+
+
+def test_synthese_en_erreur_aucun_lancement(faux_edge, faux_gtts, espion_pregeneration, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    faux_edge.pannes["Deux."] = KeyError("data")  # erreur après une première phrase rendue
+    with pytest.raises(KeyError):
+        list(moteur.synthesize_stream("Un. Deux."))
+    faux_edge.panne_globale = OSError("réseau indisponible")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("Failed to connect")
+    flux = lancer_pipeline(moteur)  # le pipeline affiche le texte seul : la synthèse a échoué
+    assert all(chemin is None for chemin, _ in flux)
+    assert moteur._fil_pregeneration is None and espion_pregeneration.appels == []
+
+
+def test_un_seul_lancement_reponses_successives_puis_simultanees(faux_edge, espion_pregeneration, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    for texte in ("Un.", "Deux.", "Trois."):
+        list(moteur.synthesize_stream(texte))
+    attendre_la_pregeneration(moteur)
+    simultanes = EdgeTTS(cache_dir=tmp_path)  # aucune réponse encore terminée
+    depart = threading.Barrier(6)
+
+    def repondre(i):
+        depart.wait(2)
+        list(simultanes.synthesize_stream(f"Réponse {i}."))
+
+    fils = [threading.Thread(target=repondre, args=(i,)) for i in range(6)]
+    for fil in fils:
+        fil.start()
+    for fil in fils:
+        fil.join(5)
+    attendre_la_pregeneration(simultanes)
+    assert espion_pregeneration.appels == ["tts-pregeneration"] * 2  # une fois par instance
+
+
+def test_le_lancement_passe_par_le_verrou(faux_edge, espion_pregeneration, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    with moteur._verrou_pregeneration:
+        fil = threading.Thread(target=lambda: list(moteur.synthesize_stream("Un.")))
+        fil.start()
+        fil.join(0.3)
+        assert fil.is_alive() and moteur._fil_pregeneration is None  # bloquée sur le verrou
+    fil.join(5)
+    attendre_la_pregeneration(moteur)
+    assert espion_pregeneration.appels == ["tts-pregeneration"]
+
+
+def test_erreur_de_la_pregeneration_journalisee_jamais_relevee_ni_relancee(faux_edge, espion_pregeneration,
+                                                                           tmp_path, caplog):
+    espion_pregeneration.erreur = FileNotFoundError("faq introuvable")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    with caplog.at_level(logging.ERROR, logger="faq_assistant.tts"):
+        assert contenus(moteur.synthesize_stream("Un.")) == ["Un."]
+        attendre_la_pregeneration(moteur)
+    erreurs = [r for r in caplog.records if r.getMessage() == "pré-génération automatique interrompue"]
+    assert len(erreurs) == 1 and erreurs[0].exc_info[0] is FileNotFoundError
+    assert contenus(moteur.synthesize_stream("Deux.")) == ["Deux."]
+    assert espion_pregeneration.appels == ["tts-pregeneration"]  # pas de relance après un échec
+
+
+def test_echec_du_demarrage_du_fil_reponse_intacte(faux_edge, espion_pregeneration, monkeypatch, tmp_path,
+                                                   caplog):
+    demarrer, refus = threading.Thread.start, []
+
+    def refuser_la_pregeneration(fil):
+        if fil.name == "tts-pregeneration" and not refus:  # seul le 1er échoue : une relance réussirait
+            refus.append(fil)
+            raise RuntimeError("can't start new thread")
+        return demarrer(fil)
+
+    monkeypatch.setattr(threading.Thread, "start", refuser_la_pregeneration)
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    with caplog.at_level(logging.WARNING, logger="faq_assistant.tts"):
+        assert contenus(moteur.synthesize_stream("Un. Deux.")) == ["Un.", "Deux."]
+    assert any("pré-génération automatique non lancée" in r.getMessage() for r in caplog.records)
+    assert contenus(moteur.synthesize_stream("Trois.")) == ["Trois."] and espion_pregeneration.appels == []
+
+
+def test_pregeneration_auto_de_bout_en_bout_cache_complet(faux_edge, en_mp3, monkeypatch, tmp_path):
+    monkeypatch.delenv("TTS_PREGENERATION")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    list(moteur.synthesize_stream(REPONSE))
+    moteur._fil_pregeneration.join(30)
+    assert not moteur._fil_pregeneration.is_alive()
+    assert moteur.verifier_hors_ligne().etat == "complet"
