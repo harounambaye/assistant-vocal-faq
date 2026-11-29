@@ -37,7 +37,7 @@ Micro ─▶ ASR faster-whisper + VAD ─▶ garde-fous (silence, urgence)
 1. Après le clone : `sh scripts/install-hooks.sh` (retire toute ligne Co-authored-by Claude).
 2. Branches : `feat/<prenom>-<sujet>`, `fix/<prenom>-<sujet>`. Jamais de push sur `main`.
 3. Avant la PR : `git pull --rebase origin main`, puis `pytest -q`.
-4. Une PR = une fonctionnalité, relue et mergée par le LeadTech (squash merge).
+4. Une PR = une fonctionnalité, relue et mergée par le LeadTech (merge commit).
 5. La CI refuse toute PR contenant une attribution Claude.
 
 ## Mesures
