@@ -13,6 +13,7 @@ import textwrap
 import threading
 import time
 import traceback
+import warnings
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -1661,3 +1662,77 @@ def test_commande_affiche_le_cache_initial(faux_edge, en_mp3, monkeypatch, tmp_p
     code, sortie = commande(["--verifier"], capsys)
     assert code == 0 and f"cache initial (lecture seule) : {initial}\n" in sortie
     assert "mp3 edge lus dans le cache initial : 57" in sortie and not (tmp_path / "travail").exists()
+
+
+# ---- cache initial versionné : contrôle non bloquant de data/tts_cache -------------
+
+class AvertissementCacheInitial(UserWarning):
+    """écart du cache initial versionné : affiché par pytest, sans faire échouer la suite ni la ci."""
+
+
+def ecarts_du_cache_initial(dossier, travail):
+    """écarts entre le dossier et les 57 mp3 edge attendus par le code actuel ; liste vide si conforme."""
+    if not dossier.is_dir():
+        return [f"{dossier} absent : aucune réponse n'est lue hors ligne au premier lancement"]
+    bilan = EdgeTTS(cache_dir=travail, cache_initial=dossier).verifier_hors_ligne()
+    ecarts = []
+    if bilan.edge_initial != bilan.phrases or bilan.invalides:
+        invalides = " ; ".join(f"{fichier} ({raison})" for fichier, raison in bilan.invalides.items())
+        ecarts.append(f"{bilan.edge_initial}/{bilan.phrases} mp3 edge valides ; textes incomplets : "
+                      f"{', '.join(sorted(bilan.textes_incomplets)) or 'aucun'} ; fichiers invalides : "
+                      f"{invalides or 'aucun'}")
+    attendus = {f"{cle_edge(p)}.mp3" for p in toutes_les_phrases()} | {"README.md"}
+    gtts = {f"{cle_gtts(p)}.mp3" for p in toutes_les_phrases()}
+    for nom in sorted(f.name for f in dossier.iterdir() if f.name not in attendus):
+        if nom in gtts:
+            raison = "mp3 gtts, alors que le cache initial est edge seulement"
+        elif re.fullmatch(r"[0-9a-f]{64}\.mp3", nom):
+            raison = "mp3 orphelin, d'aucune phrase actuelle (faq, normalisation, voix ou débit modifiés)"
+        elif nom.endswith(".part"):
+            raison = "fichier temporaire .part"
+        else:
+            raison = "fichier inattendu"
+        ecarts.append(f"{nom} : {raison}")
+    return ecarts
+
+
+def signaler_les_ecarts(dossier, travail):
+    """un avertissement par écart, aucune assertion : contrôle non bloquant (décision mt3.5b)."""
+    ecarts = ecarts_du_cache_initial(dossier, travail)
+    for ecart in ecarts:
+        warnings.warn(f"cache initial {dossier.name} : {ecart}", AvertissementCacheInitial, stacklevel=2)
+    return ecarts
+
+
+def test_cache_initial_versionne_controle_non_bloquant(tmp_path):
+    signaler_les_ecarts(tts.DOSSIER_CACHE_INITIAL, tmp_path / "travail")
+    assert not (tmp_path / "travail").exists()  # contrôle en lecture seule
+
+
+def test_controle_du_cache_initial_conforme_sans_ecart(tmp_path):
+    initial = dans_le_cache_initial(tmp_path / "initial", toutes_les_phrases(), TRAME_EDGE * 3)
+    ecrire(initial / "README.md", b"# cache initial\n")
+    assert ecarts_du_cache_initial(initial, tmp_path / "travail") == []
+
+
+def test_controle_du_cache_initial_absent_un_seul_ecart(tmp_path):
+    ecarts = ecarts_du_cache_initial(tmp_path / "absent", tmp_path / "travail")
+    assert len(ecarts) == 1 and "absent" in ecarts[0] and not (tmp_path / "absent").exists()
+
+
+def test_controle_du_cache_initial_chaque_ecart_devient_un_avertissement(tmp_path):
+    phrases = toutes_les_phrases()
+    initial = dans_le_cache_initial(tmp_path / "initial", phrases[1:], TRAME_EDGE * 3)  # 1re phrase manquante
+    abime = ecrire(initial / f"{cle_edge(phrases[2])}.mp3", b"<html>")
+    ecrire(initial / f"{cle_gtts(phrases[3])}.mp3", TRAME_GTTS * 3)
+    ecrire(initial / f"{'0' * 64}.mp3", TRAME_EDGE * 3)
+    ecrire(initial / "abc.0f.part", b"x")
+    ecrire(initial / "notes.txt", b"x")
+    avant = instantane(initial)
+    with pytest.warns(AvertissementCacheInitial) as avertissements:
+        ecarts = signaler_les_ecarts(initial, tmp_path / "travail")
+    assert len(avertissements) == len(ecarts) == 5  # aucune exception : la suite continue
+    assert ecarts[0].startswith("55/57 mp3 edge valides") and str(abime) in ecarts[0]
+    assert sorted(e.split(" : ")[1].split(",")[0] for e in ecarts[1:]) == [
+        "fichier inattendu", "fichier temporaire .part", "mp3 gtts", "mp3 orphelin"]
+    assert instantane(initial) == avant and not (tmp_path / "travail").exists()
