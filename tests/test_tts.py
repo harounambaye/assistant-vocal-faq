@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import re
+import socket
+import subprocess
 import sys
 import textwrap
 import threading
@@ -14,11 +18,18 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from faq_assistant import tts
+from faq_assistant import config, tts
 from faq_assistant.config import ROOT, SETTINGS
 from faq_assistant.pipeline import Pipeline
+from faq_assistant.text_norm import normalize_for_tts
 from faq_assistant.tts import CapaciteTTSIndisponible, EdgeTTS, cle_de_cache, decouper_en_phrases
 from faq_assistant.types import Match, Transcript
+
+
+@pytest.fixture(autouse=True)
+def sans_pregeneration_auto(monkeypatch):
+    """aucune pré-génération automatique en arrière-plan, sauf dans les tests qui la réactivent."""
+    monkeypatch.setenv("TTS_PREGENERATION", "0")
 
 
 @pytest.fixture
@@ -818,3 +829,644 @@ def test_panne_des_deux_moteurs_en_milieu_de_reponse(faux_edge, faux_gtts, tmp_p
     flux = lancer_pipeline(EdgeTTS(cache_dir=tmp_path))
     assert contenus(c for c, _ in flux if c is not None) == [PHRASE_1]  # 1re phrase lue, puis texte seul
     assert flux[0][0] is not None and flux[-1][1].status == "ok" and flux[-1][1].text == REPONSE
+
+
+# ---- pré-génération --------------------------------------------------------------
+
+SOURCES = [f"Q{i:02d}" for i in range(1, 31)] + ["MSG_ERROR", "MSG_NO_SPEECH", "MSG_UNKNOWN", "MSG_URGENT"]
+Bilan = tts.BilanPregeneration
+
+
+def phrases_de(texte):
+    """phrases lues pour un texte affiché, calculées sans passer par tts."""
+    return decouper_en_phrases(normalize_for_tts(texte))
+
+
+def toutes_les_phrases():
+    return list(dict.fromkeys(p for _, texte in tts.textes_a_pregenerer() for p in phrases_de(texte)))
+
+
+def sans_aucun_moteur(monkeypatch):
+    """ni edge-tts ni gtts : toute phrase absente du cache ferait échouer la lecture."""
+    monkeypatch.setitem(sys.modules, "edge_tts", None)
+    monkeypatch.setitem(sys.modules, "gtts", None)
+
+
+def vieillir(chemin, age_s):
+    os.utime(chemin, (time.time() - age_s,) * 2)
+
+
+def test_textes_a_pregenerer_30_reponses_puis_4_messages_depuis_leurs_sources():
+    textes = tts.textes_a_pregenerer()
+    faq = json.loads((ROOT / "data" / "faq_senelec_woyofal.json").read_text(encoding="utf-8"))["faq"]
+    assert [source for source, _ in textes] == SOURCES
+    assert textes[:30] == [(fiche["id"], fiche["reponse"]) for fiche in faq]  # mot pour mot, comme retrieval
+    messages = {nom: getattr(config, nom) for nom in dir(config) if nom.startswith("MSG_")}
+    assert dict(textes[30:]) == messages  # un nouveau MSG_ dans config.py fait échouer ce test
+
+
+def test_57_phrases_a_pregenerer_toutes_differentes():
+    phrases = [p for _, texte in tts.textes_a_pregenerer() for p in phrases_de(texte)]
+    assert len(phrases) == len(set(phrases)) == 57
+    assert [tts.phrases_a_synthetiser(t) for _, t in tts.textes_a_pregenerer()] == [
+        phrases_de(t) for _, t in tts.textes_a_pregenerer()]
+
+
+def test_pregeneration_par_edge_puis_second_passage_sans_aucun_moteur(faux_edge, faux_gtts, tmp_path):
+    phrases = toutes_les_phrases()
+    assert EdgeTTS(cache_dir=tmp_path).pregenerer() == Bilan(edge=phrases)
+    assert [a.texte for a in faux_edge.appels] == phrases
+    attendus = [tmp_path / f"{cle_edge(p)}.mp3" for p in phrases]
+    assert sorted(tmp_path.iterdir()) == sorted(attendus) and contenus(attendus) == phrases
+    second = EdgeTTS(cache_dir=tmp_path).pregenerer()  # autre instance : seul le disque compte
+    assert second == Bilan(deja_en_cache=phrases)
+    assert len(faux_edge.appels) == len(phrases) and faux_gtts.appels == []
+
+
+@pytest.mark.parametrize("edge_en_panne", [False, True], ids=["cache edge", "cache gtts"])
+def test_apres_la_pregeneration_la_lecture_sans_moteur_trouve_chaque_phrase(faux_edge, faux_gtts, monkeypatch,
+                                                                             tmp_path, edge_en_panne):
+    if edge_en_panne:
+        faux_edge.panne_globale = OSError("réseau indisponible")
+    EdgeTTS(cache_dir=tmp_path).pregenerer()
+    sans_aucun_moteur(monkeypatch)
+    cle = cle_gtts if edge_en_panne else cle_edge
+    lecteur = EdgeTTS(cache_dir=tmp_path)
+    for _, texte in tts.textes_a_pregenerer():  # le texte affiché, tel que le pipeline le transmet
+        attendus = [str(tmp_path / f"{cle(p)}.mp3") for p in phrases_de(texte)]
+        assert list(lecteur.synthesize_stream(texte)) == attendus
+
+
+def test_edge_en_panne_pregeneration_par_gtts_puis_edge_au_passage_suivant(faux_edge, faux_gtts, tmp_path,
+                                                                           horloge):
+    phrases = toutes_les_phrases()
+    faux_edge.panne_globale = OSError("réseau indisponible")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    assert moteur.pregenerer() == Bilan(gtts=phrases)
+    assert len(faux_edge.appels) == 1  # disjoncteur ouvert dès la première panne, comme à la lecture
+    assert all(t.startswith("[gtts] ") for t in contenus(tmp_path / f"{cle_gtts(p)}.mp3" for p in phrases))
+    requetes = len(faux_gtts.appels)
+    assert moteur.pregenerer() == Bilan(deja_en_cache=phrases)  # edge encore en panne : cache gtts réutilisé
+    assert len(faux_gtts.appels) == requetes
+    horloge.t += tts.PAUSE_EDGE_S + 1
+    faux_edge.panne_globale = None
+    assert moteur.pregenerer() == Bilan(edge=phrases)
+    assert all((tmp_path / f"{cle_gtts(p)}.mp3").exists() for p in phrases)  # le cache gtts reste en secours
+
+
+def test_deux_moteurs_en_panne_chaque_echec_au_bilan_sans_exception_ni_fichier(faux_edge, faux_gtts, tmp_path,
+                                                                                caplog):
+    phrases = toutes_les_phrases()
+    faux_edge.panne_globale = OSError("réseau indisponible")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("Failed to connect")
+    with caplog.at_level(logging.WARNING, logger="faq_assistant.tts"):
+        bilan = EdgeTTS(cache_dir=tmp_path).pregenerer()
+    assert bilan == Bilan(echecs=dict.fromkeys(phrases, "gTTSError: Failed to connect"))
+    assert list(bilan.echecs) == phrases and [a.texte for a in faux_gtts.appels] == phrases
+    assert list(tmp_path.iterdir()) == []  # ni mp3 ni .part
+    assert sum("pré-génération, échec" in r.getMessage() for r in caplog.records) == len(phrases)
+
+
+def test_erreur_inattendue_limitee_a_sa_phrase(faux_edge, faux_gtts, tmp_path):
+    texte = next(t for _, t in tts.textes_a_pregenerer() if len(phrases_de(t)) > 1)
+    fautive = phrases_de(texte)[0]  # la phrase suivante du même texte doit continuer
+    faux_edge.pannes[fautive] = KeyError("data")  # un bug, pas une panne : ni repli gtts ni disjoncteur
+    phrases = toutes_les_phrases()
+    bilan = EdgeTTS(cache_dir=tmp_path).pregenerer()
+    assert bilan == Bilan(edge=[p for p in phrases if p != fautive], echecs={fautive: "KeyError: 'data'"})
+    assert faux_gtts.appels == [] and not (tmp_path / f"{cle_edge(fautive)}.mp3").exists()
+
+
+def test_phrase_commune_a_deux_textes_faite_une_seule_fois(faux_edge, monkeypatch, tmp_path):
+    monkeypatch.setattr(tts, "textes_a_pregenerer", lambda: [("Q01", "Un. Deux."), ("Q02", "Deux. Trois.")])
+    assert EdgeTTS(cache_dir=tmp_path).pregenerer() == Bilan(edge=["Un.", "Deux.", "Trois."])
+    assert [a.texte for a in faux_edge.appels] == ["Un.", "Deux.", "Trois."]
+
+
+def test_une_seule_voix_par_texte_comme_a_la_lecture(faux_edge, faux_gtts, monkeypatch, tmp_path, horloge):
+    monkeypatch.setattr(tts, "PAUSE_EDGE_S", 0.0)  # disjoncteur neutre : seule la règle d'une voix joue
+    monkeypatch.setattr(tts, "textes_a_pregenerer",
+                        lambda: [("A", "Un. Deux."), ("B", "Trois. Deux."), ("C", "Quatre.")])
+    faux_edge.pannes["Trois."] = OSError("réseau coupé")
+    bilan = EdgeTTS(cache_dir=tmp_path).pregenerer()
+    assert bilan == Bilan(edge=["Un.", "Deux.", "Quatre."], gtts=["Trois.", "Deux."])
+    # hors ligne, « Deux. » prête en edge est refaite en gtts après « Trois. » : son audio gtts est prêt
+    sans_aucun_moteur(monkeypatch)
+    chemins = list(EdgeTTS(cache_dir=tmp_path).synthesize_stream("Trois. Deux."))
+    assert contenus(chemins) == [lu_par_gtts("Trois."), lu_par_gtts("Deux.")]
+
+
+def test_nettoyage_des_seuls_part_de_plus_de_60_s(faux_edge, tmp_path):
+    for nom in ("orphelin.0f.part", "recent.1e.part", "autre.mp3", "notes.txt"):
+        (tmp_path / nom).write_bytes(b"x")
+    vieillir(tmp_path / "orphelin.0f.part", 120)
+    vieillir(tmp_path / "recent.1e.part", 10)  # écriture récente ou en cours : jamais touchée
+    vieillir(tmp_path / "autre.mp3", 3600)
+    vieillir(tmp_path / "notes.txt", 3600)
+    (tmp_path / "dossier.part").mkdir()
+    vieillir(tmp_path / "dossier.part", 3600)
+    bilan = EdgeTTS(cache_dir=tmp_path).pregenerer()
+    assert bilan.parts_supprimes == 1 and len(bilan.edge) == 57
+    restants = {p.name for p in tmp_path.iterdir() if not re.fullmatch(r"[0-9a-f]{64}\.mp3", p.name)}
+    assert restants == {"recent.1e.part", "autre.mp3", "notes.txt", "dossier.part"}
+
+
+def test_nettoyage_part_impossible_a_supprimer_laisse_en_place_sans_erreur(monkeypatch, tmp_path):
+    part = tmp_path / "ouvert.0f.part"
+    part.write_bytes(b"x")
+    vieillir(part, 120)
+
+    def refuser(self, missing_ok=False):
+        raise PermissionError("ouvert par un autre processus")
+
+    monkeypatch.setattr(Path, "unlink", refuser)
+    assert EdgeTTS(cache_dir=tmp_path)._nettoyer_parts() == 0
+    assert part.exists()
+
+
+def test_nettoyage_sans_dossier_de_cache_ne_cree_rien(tmp_path):
+    absent = tmp_path / "absent"
+    assert EdgeTTS(cache_dir=absent)._nettoyer_parts() == 0 and not absent.exists()
+
+
+# ---- structure des mp3 -----------------------------------------------------------
+
+def trame(entete_hex, longueur):
+    """trame construite d'après la norme mpeg : 4 octets d'en-tête puis des données nulles."""
+    return bytes.fromhex(entete_hex) + bytes(longueur - 4)
+
+
+TRAME_EDGE = trame("FFF364C4", 144)  # mpeg-2 couche 3, 48 kbit/s, 24 khz : 72 * 48000 // 24000
+TRAME_EDGE_REMPLIE = trame("FFF366C4", 145)  # même format avec l'octet de remplissage
+TRAME_GTTS = trame("FFF344C4", 96)  # mpeg-2 couche 3, 32 kbit/s, 24 khz (vrai format gtts à confirmer)
+TRAME_MPEG1 = trame("FFFB9064", 417)  # mpeg-1 couche 3, 128 kbit/s, 44,1 khz : 144 * 128000 // 44100
+TRAME_MPEG25 = trame("FFE318C4", 72)  # mpeg-2.5 couche 3, 8 kbit/s, 8 khz
+ID3V1 = b"TAG" + bytes(125)
+
+
+def id3v2(contenu=300, version=4, pied=False):
+    """balise id3v2 de `contenu` octets ; taille « synchsafe », pied (3DI) en id3v2.4 seulement."""
+    entete = bytes([version, 0, 0x10 if pied else 0]) + bytes((contenu >> d) & 0x7F for d in (21, 14, 7, 0))
+    return b"ID3" + entete + bytes(contenu) + (b"3DI" + entete if pied else b"")
+
+
+def mp3(octets):
+    """audio des faux moteurs emballé dans des trames au format d'edge ; un audio vide reste vide."""
+    morceaux = [octets[i:i + 140] for i in range(0, len(octets), 140)]
+    return b"".join(bytes.fromhex("FFF364C4") + morceau.ljust(140, b"\0") for morceau in morceaux)
+
+
+@pytest.fixture
+def en_mp3(monkeypatch):
+    """les faux moteurs rendent des trames mp3 valides ; leurs pannes et délais restent inchangés."""
+    audio_edge, audio_gtts = tts._audio_edge, tts._audio_gtts
+
+    async def edge_en_mp3(communicate):
+        return mp3(await audio_edge(communicate))
+
+    monkeypatch.setattr(tts, "_audio_edge", edge_en_mp3)
+    monkeypatch.setattr(tts, "_audio_gtts", lambda moteur, abandon: mp3(audio_gtts(moteur, abandon)))
+
+
+def ecrire(chemin, octets):
+    chemin.write_bytes(octets)
+    return chemin
+
+
+@pytest.mark.parametrize("octets", [
+    TRAME_EDGE * 20,
+    (TRAME_EDGE + TRAME_EDGE_REMPLIE) * 5,
+    TRAME_GTTS,  # une seule trame complète suffit
+    TRAME_MPEG1 * 3,
+    TRAME_MPEG25 * 3,
+    id3v2(version=3) + TRAME_EDGE * 5,
+    id3v2(pied=True) + TRAME_EDGE * 5,
+    TRAME_EDGE * 5 + ID3V1,
+    id3v2() + TRAME_EDGE * 5 + id3v2(contenu=40) + TRAME_GTTS * 5 + ID3V1,  # morceaux concaténés
+], ids=["edge", "remplissage", "une trame", "mpeg-1", "mpeg-2.5", "id3v2.3", "id3v2.4 avec pied",
+        "id3v1 finale", "concatenation"])
+def test_mp3_structurellement_valide(tmp_path, octets):
+    assert tts.verifier_mp3(ecrire(tmp_path / "a.mp3", octets)) is None
+
+
+@pytest.mark.parametrize(("octets", "raison"), [
+    (b"", "vide"),
+    (b"[gtts] Bonjour.", "aucune trame mp3 valide à l'octet 0"),
+    (b"<!DOCTYPE html><html>erreur 429</html>", "aucune trame mp3 valide à l'octet 0"),
+    ((TRAME_EDGE * 5)[:-10], "trame tronquée à l'octet 576"),
+    (TRAME_EDGE * 2 + b"\xff\xf3", "trame tronquée à l'octet 288"),
+    (TRAME_EDGE * 3 + b"fin" + TRAME_EDGE, "aucune trame mp3 valide à l'octet 432"),
+    (id3v2(), "aucune trame audio"),
+    (id3v2()[:50] + TRAME_EDGE, "balise id3 invalide ou tronquée à l'octet 0"),
+    (b"ID3\x04\x00\x00\x00\x00\x00\x80" + bytes(128) + TRAME_EDGE,  # 0x80 lu sans masque : 128 octets
+     "balise id3 invalide ou tronquée à l'octet 0"),
+    (b"ID3\x05\x00\x00\x00\x00\x00\x00" + TRAME_EDGE, "balise id3 invalide ou tronquée à l'octet 0"),
+    (TRAME_EDGE + ID3V1 + TRAME_EDGE, "aucune trame mp3 valide à l'octet 144"),
+    (trame("7FF364C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFEB64C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFF564C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFF764C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFF304C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFF3F4C4", 144), "aucune trame mp3 valide à l'octet 0"),
+    (trame("FFF36CC4", 144), "aucune trame mp3 valide à l'octet 0"),
+], ids=["vide", "texte", "html", "derniere trame tronquee", "en-tete tronque", "octets parasites",
+        "id3 sans audio", "id3 tronquee", "id3 non synchsafe", "id3 version inconnue", "id3v1 au milieu",
+        "sans synchronisation", "version reservee", "couche 2", "couche 1", "debit libre", "debit interdit",
+        "frequence reservee"])
+def test_mp3_invalide_avec_sa_raison(tmp_path, octets, raison):
+    assert tts.verifier_mp3(ecrire(tmp_path / "a.mp3", octets)) == raison
+
+
+def test_mp3_absent_ou_illisible(tmp_path):
+    assert tts.verifier_mp3(tmp_path / "absent.mp3") == "absent"
+    (tmp_path / "dossier.mp3").mkdir()
+    assert tts.verifier_mp3(tmp_path / "dossier.mp3").startswith("illisible : ")
+
+
+# ---- vérification hors ligne du cache ---------------------------------------------
+
+def instantane(dossier):
+    """nom : (taille, date de modification en ns, contenu) de chaque fichier du dossier."""
+    return {f.name: (f.stat().st_size, f.stat().st_mtime_ns, f.read_bytes()) for f in dossier.iterdir()}
+
+
+def bloquer_le_reseau(monkeypatch):
+    def interdit(*args, **kwargs):
+        raise AssertionError("accès réseau interdit")
+
+    for nom in ("socket", "create_connection", "getaddrinfo"):
+        monkeypatch.setattr(socket, nom, interdit)
+
+
+@pytest.mark.parametrize("edge_en_panne", [False, True], ids=["cache edge", "cache gtts"])
+def test_cache_complet_et_valide_apres_la_pregeneration(faux_edge, faux_gtts, en_mp3, tmp_path,
+                                                        edge_en_panne):
+    if edge_en_panne:
+        faux_edge.panne_globale = OSError("réseau indisponible")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    moteur.pregenerer()
+    bilan = moteur.verifier_hors_ligne()
+    assert (bilan.etat, bilan.phrases, bilan.edge, bilan.gtts) == ("complet", 57, 0 if edge_en_panne else 57,
+                                                                   57 if edge_en_panne else 0)
+    assert bilan.textes_lisibles == SOURCES and bilan.textes_incomplets == {} and bilan.invalides == {}
+
+
+def test_phrase_manquante_cache_incomplet(faux_edge, en_mp3, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    moteur.pregenerer()
+    manquante = phrases_de(config.MSG_ERROR)[1]
+    (tmp_path / f"{cle_edge(manquante)}.mp3").unlink()
+    bilan = moteur.verifier_hors_ligne()
+    assert bilan.etat == "incomplet" and bilan.textes_incomplets == {"MSG_ERROR": [manquante]}
+    assert bilan.invalides == {} and len(bilan.textes_lisibles) == 33 and bilan.edge == 56
+
+
+@pytest.mark.parametrize(("octets", "raison"), [
+    (b"", "vide"),
+    ((TRAME_EDGE * 3)[:-1], "trame tronquée à l'octet 288"),
+    (b"<html>", "aucune trame mp3 valide à l'octet 0"),
+], ids=["vide", "tronque", "html"])
+def test_fichier_inutilisable_cache_invalide_meme_s_il_est_aussi_incomplet(faux_edge, en_mp3, tmp_path,
+                                                                           octets, raison):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    moteur.pregenerer()
+    phrases = toutes_les_phrases()
+    abime = ecrire(tmp_path / f"{cle_edge(phrases[0])}.mp3", octets)
+    (tmp_path / f"{cle_edge(phrases[-1])}.mp3").unlink()
+    bilan = moteur.verifier_hors_ligne()
+    assert bilan.etat == "invalide" and bilan.invalides == {str(abime): raison}
+    assert bilan.textes_incomplets == {"Q01": [phrases[0]], "MSG_URGENT": [phrases[-1]]}
+    assert abime.read_bytes() == octets  # signalé, jamais supprimé ni remplacé
+
+
+def test_cache_absent_dossier_inexistant_jamais_cree(tmp_path):
+    dossier = tmp_path / "jamais-cree"
+    bilan = EdgeTTS(cache_dir=dossier).verifier_hors_ligne()
+    assert (bilan.etat, bilan.edge, bilan.gtts, bilan.invalides) == ("absent", 0, 0, {})
+    assert len(bilan.textes_incomplets) == 34 and not dossier.exists()
+
+
+def test_cache_absent_dossier_sans_aucun_de_nos_fichiers(tmp_path):
+    ecrire(tmp_path / "notes.txt", b"x")
+    ecrire(tmp_path / f"{'0' * 64}.mp3", TRAME_EDGE)  # mp3 valide mais d'une autre phrase
+    assert EdgeTTS(cache_dir=tmp_path).verifier_hors_ligne().etat == "absent"
+
+
+@pytest.mark.parametrize(("edge", "gtts", "manquantes"), [
+    (["Deux."], ["Un."], ["Deux."]),  # « Deux. » serait refaite en gtts après « Un. » : introuvable
+    (["Un."], ["Deux."], []),  # edge puis gtts : lisible
+    (["Deux."], ["Un.", "Deux."], []),
+    (["Un.", "Deux."], [], []),
+], ids=["gtts puis edge seul", "edge puis gtts", "gtts complet", "edge complet"])
+def test_verification_fidele_a_la_lecture_une_seule_voix_par_texte(monkeypatch, tmp_path, edge, gtts,
+                                                                    manquantes):
+    monkeypatch.setattr(tts, "textes_a_pregenerer", lambda: [("A", "Un. Deux.")])
+    for phrase in edge:
+        ecrire(tmp_path / f"{cle_edge(phrase)}.mp3", TRAME_EDGE * 3)
+    for phrase in gtts:
+        ecrire(tmp_path / f"{cle_gtts(phrase)}.mp3", TRAME_GTTS * 3)
+    bilan = EdgeTTS(cache_dir=tmp_path).verifier_hors_ligne()
+    assert (bilan.etat, bilan.textes_incomplets) == (("incomplet", {"A": manquantes}) if manquantes
+                                                     else ("complet", {}))
+    sans_aucun_moteur(monkeypatch)  # la lecture réelle hors ligne donne le même verdict
+    lecture = EdgeTTS(cache_dir=tmp_path).synthesize_stream("Un. Deux.")
+    if manquantes:
+        with pytest.raises(ImportError):
+            list(lecture)
+    else:
+        assert len(list(lecture)) == 2
+
+
+def test_verification_sans_reseau_ni_moteur_ne_cree_supprime_ni_modifie_rien(faux_edge, en_mp3, monkeypatch,
+                                                                            tmp_path):
+    EdgeTTS(cache_dir=tmp_path).pregenerer()
+    phrases = toutes_les_phrases()
+    ecrire(tmp_path / f"{cle_edge(phrases[0])}.mp3", b"")
+    ecrire(tmp_path / f"{cle_edge(phrases[1])}.mp3", TRAME_EDGE[:-1])
+    vieillir(ecrire(tmp_path / "orphelin.0f.part", b"x"), 3600)  # la vérification ne nettoie pas
+    avant = instantane(tmp_path)
+    sans_aucun_moteur(monkeypatch)
+    bloquer_le_reseau(monkeypatch)
+    bilan = EdgeTTS(cache_dir=tmp_path).verifier_hors_ligne()
+    assert bilan.etat == "invalide" and len(bilan.invalides) == 2
+    assert instantane(tmp_path) == avant
+
+
+# ---- ligne de commande -----------------------------------------------------------
+
+def commande(argv, capsys):
+    code = tts.main(argv)
+    return code, capsys.readouterr().out
+
+
+def test_commande_verifier_quatre_etats_et_codes_de_sortie(faux_edge, en_mp3, monkeypatch, tmp_path, capsys):
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("TTS_CACHE_DIR", str(cache))
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 4 and "état : absent (code 4)" in sortie and not cache.exists()
+    EdgeTTS(cache_dir=cache).pregenerer()
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 0 and "textes lisibles hors ligne : 34/34" in sortie
+    assert f"cache tts : {cache}" in sortie and "état : complet et valide (code 0)" in sortie
+    phrases = toutes_les_phrases()
+    (cache / f"{cle_edge(phrases[-1])}.mp3").unlink()
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 1 and f"MSG_URGENT incomplet, sans audio lisible : « {phrases[-1]} »" in sortie
+    assert "état : incomplet (code 1)" in sortie
+    abime = ecrire(cache / f"{cle_edge(phrases[0])}.mp3", b"<html>")
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 3 and f"{abime} : aucune trame mp3 valide à l'octet 0" in sortie
+    assert "état : invalide (code 3)" in sortie and abime.read_bytes() == b"<html>"
+
+
+def test_commande_pregenerer_puis_verifier(faux_edge, en_mp3, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path))
+    code, sortie = commande(["--pregenerer"], capsys)
+    assert code == 0 and "pré-génération : 0 déjà en cache, 57 edge, 0 gtts, 0 échecs" in sortie
+    assert "état : complet et valide (code 0)" in sortie
+    code, sortie = commande(["--pregenerer"], capsys)
+    assert code == 0 and "pré-génération : 57 déjà en cache, 0 edge" in sortie
+
+
+def test_commande_pregenerer_echec_partiel_incomplet_et_panne_totale_absent(faux_edge, faux_gtts, en_mp3,
+                                                                           monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path / "partiel"))
+    faux_edge.pannes[toutes_les_phrases()[0]] = KeyError("data")
+    code, sortie = commande(["--pregenerer"], capsys)
+    assert code == 1 and "56 edge, 0 gtts, 1 échecs" in sortie and "état : incomplet (code 1)" in sortie
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path / "hors-ligne"))
+    faux_edge.panne_globale = OSError("réseau indisponible")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("Failed to connect")
+    code, sortie = commande(["--pregenerer"], capsys)
+    assert code == 4 and "57 échecs" in sortie and "état : absent (code 4)" in sortie
+
+
+@pytest.mark.parametrize("argv", [[], ["--pregenerer", "--verifier"], ["--cache-dir", "x"]],
+                         ids=["sans option", "deux options", "option inconnue"])
+def test_commande_erreur_d_usage_code_2(argv, capsys):
+    with pytest.raises(SystemExit) as sortie:
+        tts.main(argv)
+    assert sortie.value.code == 2
+
+
+def test_commande_python_m_reelle(tmp_path):
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), TTS_CACHE_DIR=str(tmp_path / "cache"),
+               PYTHONIOENCODING="utf-8")
+    resultat = subprocess.run([sys.executable, "-m", "faq_assistant.tts", "--verifier"], cwd=ROOT, env=env,
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert resultat.returncode == 4 and "état : absent (code 4)" in resultat.stdout
+    assert not (tmp_path / "cache").exists()
+
+
+# ---- pipeline réel hors ligne ----------------------------------------------------
+
+class _ASRFixe:
+    def __init__(self, texte="question sur le compteur woyofal", erreur=None):
+        self.texte, self.erreur = texte, erreur
+
+    def transcribe(self, audio_path):
+        if self.erreur is not None:
+            raise self.erreur
+        return Transcript(text=self.texte, duration_s=2.0 if self.texte else 0.0)
+
+
+class _RechercheFixe:
+    def __init__(self, match=None):
+        self.match = match
+
+    def search(self, query, k=3):
+        return self.match
+
+
+def test_pipeline_reel_hors_ligne_lit_les_30_reponses_et_les_4_messages_depuis_le_cache(faux_edge, en_mp3,
+                                                                                       monkeypatch, tmp_path):
+    EdgeTTS(cache_dir=tmp_path).pregenerer()
+    sans_aucun_moteur(monkeypatch)
+    bloquer_le_reseau(monkeypatch)
+    lecteur = EdgeTTS(cache_dir=tmp_path)
+    scenarios = [(_ASRFixe(), _RechercheFixe(Match(source, "?", texte, 0.95)), texte)
+                 for source, texte in tts.textes_a_pregenerer()[:30]]
+    urgence = "il y a un fil électrique tombé devant chez moi"
+    scenarios += [(_ASRFixe(""), _RechercheFixe(), config.MSG_NO_SPEECH),
+                  (_ASRFixe(urgence), _RechercheFixe(), config.MSG_URGENT),
+                  (_ASRFixe(), _RechercheFixe(Match("Q01", "?", "sans rapport", 0.2)), config.MSG_UNKNOWN),
+                  (_ASRFixe(erreur=RuntimeError("micro débranché")), _RechercheFixe(), config.MSG_ERROR)]
+    for asr, recherche, attendu in scenarios:
+        flux = list(Pipeline(asr, recherche, lecteur).run_stream("note.ogg"))
+        assert flux[-1][1].text == attendu
+        assert [c for c, _ in flux if c is not None] == [str(tmp_path / f"{cle_edge(p)}.mp3")
+                                                         for p in phrases_de(attendu)]
+    jamais = Match("Q99", "?", "Réponse jamais pré-générée.", 0.95)  # hors cache : texte seul
+    flux = list(Pipeline(_ASRFixe(), _RechercheFixe(jamais), lecteur).run_stream("note.ogg"))
+    assert all(c is None for c, _ in flux) and flux[-1][1].text == jamais.answer
+
+
+# ---- pré-génération automatique en arrière-plan ----------------------------------
+
+@pytest.fixture
+def espion_pregeneration(monkeypatch):
+    """pré-génération automatique réactivée ; pregenerer() remplacé par un espion qui bloque ou lève."""
+    monkeypatch.delenv("TTS_PREGENERATION")
+    etat = SimpleNamespace(appels=[], debut=threading.Event(), liberer=threading.Event(), bloquer=False,
+                           erreur=None)
+
+    def espion(moteur):
+        etat.appels.append(threading.current_thread().name)
+        etat.debut.set()
+        if etat.bloquer:
+            assert etat.liberer.wait(5), "pré-génération jamais libérée"
+        if etat.erreur is not None:
+            raise etat.erreur
+        return tts.BilanPregeneration()
+
+    monkeypatch.setattr(EdgeTTS, "pregenerer", espion)
+    return etat
+
+
+def attendre_la_pregeneration(moteur):
+    moteur._fil_pregeneration.join(5)
+    assert not moteur._fil_pregeneration.is_alive()
+
+
+@pytest.mark.parametrize(("valeur", "lancee"), [(None, True), ("1", True), ("0", False), (" 0 ", False)],
+                         ids=["absente", "1", "0", "0 avec espaces"])
+def test_pregeneration_auto_active_par_defaut_et_desactivee_par_0(faux_edge, espion_pregeneration,
+                                                                  monkeypatch, tmp_path, valeur, lancee):
+    if valeur is not None:
+        monkeypatch.setenv("TTS_PREGENERATION", valeur)
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    for texte in ("Un.", "Deux.", "Trois."):
+        assert contenus(moteur.synthesize_stream(texte)) == [texte]
+    if lancee:
+        attendre_la_pregeneration(moteur)
+        assert espion_pregeneration.appels == ["tts-pregeneration"] and moteur._fil_pregeneration.daemon
+    else:
+        assert espion_pregeneration.appels == [] and moteur._fil_pregeneration is None
+
+
+def test_constructeur_ne_lance_rien(espion_pregeneration, monkeypatch, tmp_path):
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path / "cache"))
+    avant = threading.enumerate()
+    moteur = EdgeTTS()
+    assert moteur._fil_pregeneration is None and fils_nouveaux("tts-pregeneration", avant) == []
+    assert espion_pregeneration.appels == [] and not (tmp_path / "cache").exists()
+
+
+def test_lancement_seulement_apres_la_fin_normale_de_la_reponse(faux_edge, espion_pregeneration, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    flux = moteur.synthesize_stream("Un. Deux.")
+    next(flux)
+    next(flux)  # dernier mp3 rendu, mais la réponse n'est pas encore lue jusqu'au bout
+    assert moteur._fil_pregeneration is None
+    assert next(flux, None) is None  # fin normale du générateur
+    attendre_la_pregeneration(moteur)
+    assert espion_pregeneration.appels == ["tts-pregeneration"]
+
+
+def test_la_reponse_n_attend_pas_la_pregeneration(faux_edge, espion_pregeneration, tmp_path):
+    espion_pregeneration.bloquer = True
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    assert contenus(moteur.synthesize_stream("Un. Deux.")) == ["Un.", "Deux."]  # rendue, espion encore bloqué
+    assert espion_pregeneration.debut.wait(2) and moteur._fil_pregeneration.is_alive()
+    espion_pregeneration.liberer.set()
+    attendre_la_pregeneration(moteur)
+
+
+def test_reponse_interrompue_aucun_lancement_la_suivante_complete_lance(faux_edge, espion_pregeneration,
+                                                                         tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    flux = moteur.synthesize_stream("Un. Deux.")
+    next(flux)
+    flux.close()  # lecture arrêtée avant la fin
+    flux = moteur.synthesize_stream("Trois.")
+    next(flux)
+    flux.close()  # tous les mp3 rendus, mais générateur fermé sans fin normale
+    assert moteur._fil_pregeneration is None and espion_pregeneration.appels == []
+    list(moteur.synthesize_stream("Quatre."))  # première réponse lue jusqu'au bout
+    attendre_la_pregeneration(moteur)
+    assert espion_pregeneration.appels == ["tts-pregeneration"]
+
+
+def test_synthese_en_erreur_aucun_lancement(faux_edge, faux_gtts, espion_pregeneration, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    faux_edge.pannes["Deux."] = KeyError("data")  # erreur après une première phrase rendue
+    with pytest.raises(KeyError):
+        list(moteur.synthesize_stream("Un. Deux."))
+    faux_edge.panne_globale = OSError("réseau indisponible")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("Failed to connect")
+    flux = lancer_pipeline(moteur)  # le pipeline affiche le texte seul : la synthèse a échoué
+    assert all(chemin is None for chemin, _ in flux)
+    assert moteur._fil_pregeneration is None and espion_pregeneration.appels == []
+
+
+def test_un_seul_lancement_reponses_successives_puis_simultanees(faux_edge, espion_pregeneration, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    for texte in ("Un.", "Deux.", "Trois."):
+        list(moteur.synthesize_stream(texte))
+    attendre_la_pregeneration(moteur)
+    simultanes = EdgeTTS(cache_dir=tmp_path)  # aucune réponse encore terminée
+    depart = threading.Barrier(6)
+
+    def repondre(i):
+        depart.wait(2)
+        list(simultanes.synthesize_stream(f"Réponse {i}."))
+
+    fils = [threading.Thread(target=repondre, args=(i,)) for i in range(6)]
+    for fil in fils:
+        fil.start()
+    for fil in fils:
+        fil.join(5)
+    attendre_la_pregeneration(simultanes)
+    assert espion_pregeneration.appels == ["tts-pregeneration"] * 2  # une fois par instance
+
+
+def test_le_lancement_passe_par_le_verrou(faux_edge, espion_pregeneration, tmp_path):
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    with moteur._verrou_pregeneration:
+        fil = threading.Thread(target=lambda: list(moteur.synthesize_stream("Un.")))
+        fil.start()
+        fil.join(0.3)
+        assert fil.is_alive() and moteur._fil_pregeneration is None  # bloquée sur le verrou
+    fil.join(5)
+    attendre_la_pregeneration(moteur)
+    assert espion_pregeneration.appels == ["tts-pregeneration"]
+
+
+def test_erreur_de_la_pregeneration_journalisee_jamais_relevee_ni_relancee(faux_edge, espion_pregeneration,
+                                                                           tmp_path, caplog):
+    espion_pregeneration.erreur = FileNotFoundError("faq introuvable")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    with caplog.at_level(logging.ERROR, logger="faq_assistant.tts"):
+        assert contenus(moteur.synthesize_stream("Un.")) == ["Un."]
+        attendre_la_pregeneration(moteur)
+    erreurs = [r for r in caplog.records if r.getMessage() == "pré-génération automatique interrompue"]
+    assert len(erreurs) == 1 and erreurs[0].exc_info[0] is FileNotFoundError
+    assert contenus(moteur.synthesize_stream("Deux.")) == ["Deux."]
+    assert espion_pregeneration.appels == ["tts-pregeneration"]  # pas de relance après un échec
+
+
+def test_echec_du_demarrage_du_fil_reponse_intacte(faux_edge, espion_pregeneration, monkeypatch, tmp_path,
+                                                   caplog):
+    demarrer, refus = threading.Thread.start, []
+
+    def refuser_la_pregeneration(fil):
+        if fil.name == "tts-pregeneration" and not refus:  # seul le 1er échoue : une relance réussirait
+            refus.append(fil)
+            raise RuntimeError("can't start new thread")
+        return demarrer(fil)
+
+    monkeypatch.setattr(threading.Thread, "start", refuser_la_pregeneration)
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    with caplog.at_level(logging.WARNING, logger="faq_assistant.tts"):
+        assert contenus(moteur.synthesize_stream("Un. Deux.")) == ["Un.", "Deux."]
+    assert any("pré-génération automatique non lancée" in r.getMessage() for r in caplog.records)
+    assert contenus(moteur.synthesize_stream("Trois.")) == ["Trois."] and espion_pregeneration.appels == []
+
+
+def test_pregeneration_auto_de_bout_en_bout_cache_complet(faux_edge, en_mp3, monkeypatch, tmp_path):
+    monkeypatch.delenv("TTS_PREGENERATION")
+    moteur = EdgeTTS(cache_dir=tmp_path)
+    list(moteur.synthesize_stream(REPONSE))
+    moteur._fil_pregeneration.join(30)
+    assert not moteur._fil_pregeneration.is_alive()
+    assert moteur.verifier_hors_ligne().etat == "complet"
