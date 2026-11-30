@@ -20,26 +20,32 @@ Choix retenus :
    abandonné (dns bloqué, requête lente) finit seul, ne touche jamais au disque et reste compté
    dans MAX_FILS_SYNTHESE jusqu'à sa fin réelle. sans place libre : CapaciteTTSIndisponible, qui
    n'est pas une panne d'edge (disjoncteur intact) ; sans place pour gtts, texte seul.
-7. cache disque : clé sha-256 de (moteur, voix, débit, phrase normalisée), dossier .cache/tts
-   (déjà ignoré par git) ou TTS_CACHE_DIR. les moteurs rendent des octets en mémoire ; seul le
-   fil appelant écrit, dans un fichier temporaire puis par renommage atomique.
+7. cache disque : clé sha-256 de (moteur, voix, débit, phrase normalisée), dans deux dossiers.
+   - cache de travail, .cache/tts (déjà ignoré par git) ou TTS_CACHE_DIR : toujours lu en premier,
+     seul dossier écrit ou nettoyé. les moteurs rendent des octets en mémoire ; seul le fil
+     appelant écrit, dans un fichier temporaire puis par renommage atomique.
+   - cache initial, data/tts_cache (versionné) : lu ensuite, jamais écrit, mp3 edge seulement.
+     TTS_CACHE_INITIAL=0 le désactive, par exemple pour mesurer edge à froid.
 8. pré-génération (EdgeTTS.pregenerer) : les 30 réponses de la faq, telles que retrieval les rend
    au pipeline, et les 4 messages système. chaque texte suit le chemin de la lecture (mêmes
    phrases, mêmes clés ; cache edge, edge, cache gtts, gtts ; une seule voix par texte), une
-   phrase à la fois. un échec reste limité à sa phrase et figure au bilan. les .part de plus de
-   AGE_MIN_PART_S, laissés par un processus tué en pleine écriture, sont supprimés.
+   phrase à la fois. une phrase du cache initial compte comme déjà en cache, sans copie. un échec
+   reste limité à sa phrase et figure au bilan. les .part de plus de AGE_MIN_PART_S, laissés par
+   un processus tué en pleine écriture, sont supprimés du cache de travail.
    lancement : à la demande (ligne de commande), ou automatiquement dans un fil démon, une seule
    fois par instance, dès qu'une réponse a été lue jusqu'au bout sans erreur ni interruption ; la
    réponse n'attend jamais ce fil. TTS_PREGENERATION=0 désactive ce lancement automatique.
 9. vérification hors ligne (EdgeTTS.verifier_hors_ligne) : lecture seule, sans réseau ni moteur.
    chaque mp3 est parcouru trame par trame (verifier_mp3) ; la structure est vérifiée, pas le son.
-   un fichier invalide est signalé, jamais supprimé, remplacé ni réparé.
+   elle suit la lecture : le fichier servi (cache de travail, puis cache initial) décide. tout
+   fichier invalide est signalé, même masqué par un autre, jamais supprimé, remplacé ni réparé.
 
 Ligne de commande, depuis la racine du dépôt (le paquet n'est pas installé : src dans PYTHONPATH) :
     PowerShell : $env:PYTHONPATH = "src"; python -m faq_assistant.tts --verifier
     Colab      : !PYTHONPATH=src python -m faq_assistant.tts --pregenerer
 --pregenerer prépare le cache puis le vérifie ; --verifier le vérifie seulement.
-dossier du cache : TTS_CACHE_DIR, sinon .cache/tts.
+dossiers : cache de travail TTS_CACHE_DIR, sinon .cache/tts ; cache initial data/tts_cache, en
+lecture seule (TTS_CACHE_INITIAL=0 : désactivé).
 codes de sortie : 0 complet et valide, 1 incomplet, 2 erreur d'usage, 3 invalide, 4 absent.
 """
 from __future__ import annotations
@@ -74,6 +80,7 @@ MAX_FILS_SYNTHESE = 8  # fils de synthèse vivants par instance, abandonnés com
 PHRASES_EN_AVANCE = 2  # synthétisées en parallèle : la phrase rendue et la suivante
 LANGUE_GTTS = "fr"
 DOSSIER_CACHE_DEFAUT = ROOT / ".cache" / "tts"
+DOSSIER_CACHE_INITIAL = ROOT / "data" / "tts_cache"  # versionné, lecture seule, mp3 edge seulement
 FIN_DE_PHRASE = re.compile(r"(?<=[.!?…])\s+")
 AGE_MIN_PART_S = 60.0  # un .part plus ancien est orphelin : l'écriture d'un mp3 en mémoire dure des ms
 MESSAGES_SYSTEME = {"MSG_ERROR": MSG_ERROR, "MSG_NO_SPEECH": MSG_NO_SPEECH,
@@ -122,6 +129,11 @@ def cle_de_cache(moteur: str, voix: str, debit: str, phrase: str) -> str:
 
 def dossier_de_cache() -> Path:
     return Path(os.getenv("TTS_CACHE_DIR") or DOSSIER_CACHE_DEFAUT)
+
+
+def dossier_cache_initial() -> Path | None:
+    """data/tts_cache, ou None si TTS_CACHE_INITIAL=0 ; aucun accès disque."""
+    return None if os.getenv("TTS_CACHE_INITIAL", "1").strip() == "0" else DOSSIER_CACHE_INITIAL
 
 
 def en_cache(fichier: Path) -> bool:
@@ -234,15 +246,18 @@ class BilanVerification:
     textes_lisibles: list[str] = field(default_factory=list)  # sources lisibles en entier sans réseau
     textes_incomplets: dict[str, list[str]] = field(default_factory=dict)  # source : phrases sans audio
     invalides: dict[str, str] = field(default_factory=dict)  # fichier présent mais inutilisable : raison
+    edge_initial: int = 0  # phrases dont le mp3 edge valide est servi par le cache initial
 
 
 class EdgeTTS:
     def __init__(self, voice: str | None = None, rate: str | None = None,
-                 cache_dir: str | Path | None = None):
-        """sans argument : voix et débit de config.py. aucun import, accès disque ni réseau ici."""
+                 cache_dir: str | Path | None = None, cache_initial: str | Path | None = None):
+        """sans argument : voix et débit de config.py, dossiers de l'environnement (dossier_de_cache,
+        dossier_cache_initial). aucun import, accès disque ni réseau ici."""
         self.voice = voice or SETTINGS.tts_voice
         self.rate = rate or SETTINGS.tts_rate
         self.cache_dir = Path(cache_dir) if cache_dir is not None else dossier_de_cache()
+        self.cache_initial = Path(cache_initial) if cache_initial is not None else dossier_cache_initial()
         self._verrou_disjoncteur = threading.Lock()
         self._edge_coupe_jusqu_a = 0.0  # heure (monotonic) avant laquelle edge n'est pas réessayé
         self._places = threading.BoundedSemaphore(MAX_FILS_SYNTHESE)
@@ -311,7 +326,7 @@ class EdgeTTS:
                 if (phrase, sur_gtts.is_set()) in vues:
                     continue
                 vues.add((phrase, sur_gtts.is_set()))
-                deja = {moteur: en_cache(self._fichier(moteur, phrase)) for moteur in ("edge", "gtts")}
+                deja = {moteur: self._trouver(moteur, phrase) is not None for moteur in ("edge", "gtts")}
                 try:
                     _, moteur = self._produire(phrase, sur_gtts)
                 except Exception as exc:
@@ -334,22 +349,25 @@ class EdgeTTS:
         """état du cache des textes pré-générés ; ni réseau ni moteur, et rien n'est créé ni modifié.
 
         un texte est lisible si chaque phrase a un mp3 valide en suivant la lecture : edge tant
-        qu'aucune phrase du texte n'est passée à gtts, gtts ensuite. priorité des états : absent
-        (aucun fichier), invalide (un fichier présent est vide ou mal formé), incomplet, complet.
+        qu'aucune phrase du texte n'est passée à gtts, gtts ensuite ; pour chaque moteur, le fichier
+        servi est celui du cache de travail, sinon celui du cache initial. priorité des états :
+        absent (aucun fichier), invalide (un fichier présent est vide ou mal formé, même masqué),
+        incomplet, complet.
         """
-        raisons: dict[tuple[str, str], str | None] = {}  # (moteur, phrase) : None si le mp3 est valide
+        raisons: dict[tuple[str, str], str | None] = {}  # (moteur, phrase) : None si le mp3 servi est valide
         lisibles: list[str] = []
         incomplets: dict[str, list[str]] = {}
         invalides: dict[str, str] = {}
+        initiales: set[str] = set()  # phrases dont le mp3 edge valide vient du cache initial
         for source, texte in textes_a_pregenerer():
             sur_gtts, manquantes = False, []
             for phrase in phrases_a_synthetiser(texte):
                 for moteur in ("edge", "gtts"):
                     if (moteur, phrase) not in raisons:
-                        fichier = self._fichier(moteur, phrase)
-                        raisons[moteur, phrase] = raison = verifier_mp3(fichier)
-                        if raison not in (None, "absent"):
-                            invalides[str(fichier)] = raison
+                        raison, servi = self._controler(moteur, phrase, invalides)
+                        raisons[moteur, phrase] = raison
+                        if raison is None and servi != self._fichier(moteur, phrase):
+                            initiales.add(phrase)
                 if not sur_gtts and raisons["edge", phrase] is None:
                     continue
                 if raisons["gtts", phrase] is None:
@@ -361,20 +379,36 @@ class EdgeTTS:
             else:
                 lisibles.append(source)
         phrases = {phrase for _, phrase in raisons}
-        if all(raison == "absent" for raison in raisons.values()):
+        if not invalides and all(raison == "absent" for raison in raisons.values()):
             etat = "absent"
         else:
             etat = "invalide" if invalides else "incomplet" if incomplets else "complet"
         return BilanVerification(etat, len(phrases), sum(raisons["edge", p] is None for p in phrases),
                                  sum(raisons["gtts", p] is None for p in phrases), lisibles, incomplets,
-                                 invalides)
+                                 invalides, edge_initial=len(initiales))
+
+    def _controler(self, moteur: str, phrase: str,
+                   invalides: dict[str, str]) -> tuple[str | None, Path | None]:
+        """(raison du fichier servi, None s'il est valide ; fichier servi, None si aucun) ; lecture seule.
+
+        chaque fichier présent mais invalide est ajouté à invalides, même s'il est masqué par un autre.
+        """
+        raison_servie, servi = "absent", None
+        for fichier in self._fichiers_lus(moteur, phrase):
+            raison = verifier_mp3(fichier)
+            if raison not in (None, "absent"):
+                invalides[str(fichier)] = raison
+            if servi is None and en_cache(fichier):
+                raison_servie, servi = raison, fichier
+        return raison_servie, servi
 
     def _produire(self, phrase: str, sur_gtts: threading.Event) -> tuple[str, str]:
         """(chemin du mp3, moteur) : cache edge, edge, puis cache gtts, gtts ; erreur de gtts : remonte."""
         if not sur_gtts.is_set():
+            servi = self._trouver("edge", phrase)
+            if servi is not None:  # même disjoncteur ouvert : garantie hors ligne
+                return str(servi), "edge"
             cible = self._fichier("edge", phrase)
-            if en_cache(cible):  # même disjoncteur ouvert : garantie hors ligne
-                return str(cible), "edge"
             if self._edge_autorise():
                 try:
                     self._ecrire(cible, self._synthetiser_edge(phrase))
@@ -386,15 +420,27 @@ class EdgeTTS:
                         log.warning("edge indisponible, gtts pendant %.0f s : %s", PAUSE_EDGE_S, exc)
                     else:
                         log.debug("edge indisponible, disjoncteur déjà ouvert : %s", exc)
-        cible = self._fichier("gtts", phrase)
-        if not en_cache(cible):
-            self._ecrire(cible, self._synthetiser_gtts(phrase))
-        return str(cible), "gtts"
+        servi = self._trouver("gtts", phrase)
+        if servi is None:
+            servi = self._fichier("gtts", phrase)
+            self._ecrire(servi, self._synthetiser_gtts(phrase))
+        return str(servi), "gtts"
 
     def _fichier(self, moteur: str, phrase: str) -> Path:
-        """mp3 de la phrase pour ce moteur ; seule source des clés, à la lecture et en pré-génération."""
+        """mp3 de la phrase pour ce moteur dans le cache de travail, seul écrit ; seule source des clés."""
         voix, debit = (self.voice, self.rate) if moteur == "edge" else (LANGUE_GTTS, "")
         return self.cache_dir / f"{cle_de_cache(moteur, voix, debit, phrase)}.mp3"
+
+    def _fichiers_lus(self, moteur: str, phrase: str) -> list[Path]:
+        """emplacements lus, dans l'ordre : cache de travail, puis cache initial (edge seulement)."""
+        travail = self._fichier(moteur, phrase)
+        if moteur == "edge" and self.cache_initial is not None:
+            return [travail, self.cache_initial / travail.name]
+        return [travail]
+
+    def _trouver(self, moteur: str, phrase: str) -> Path | None:
+        """premier mp3 non vide parmi les emplacements lus ; None si aucun."""
+        return next((fichier for fichier in self._fichiers_lus(moteur, phrase) if en_cache(fichier)), None)
 
     def _ecrire(self, cible: Path, octets: bytes) -> None:
         """écriture atomique par le fil appelant : un mp3 tronqué n'entre jamais dans le cache."""
@@ -520,6 +566,7 @@ def _afficher_verification(bilan: BilanVerification) -> None:
     total = len(bilan.textes_lisibles) + len(bilan.textes_incomplets)
     print(f"textes lisibles hors ligne : {len(bilan.textes_lisibles)}/{total}")
     print(f"phrases : {bilan.phrases}, mp3 edge valides : {bilan.edge}, mp3 gtts valides : {bilan.gtts}")
+    print(f"mp3 edge lus dans le cache initial : {bilan.edge_initial}")
     for fichier, raison in bilan.invalides.items():
         print(f"  fichier invalide, laissé en place : {fichier} : {raison}")
     if bilan.etat != "absent":  # absent : toutes les phrases manquent, la liste n'apprend rien
@@ -530,7 +577,7 @@ def _afficher_verification(bilan: BilanVerification) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """pré-génère et/ou vérifie le cache de TTS_CACHE_DIR ; rend le code de sortie de la vérification."""
+    """pré-génère et/ou vérifie le cache de travail, avec le cache initial ; rend le code de vérification."""
     analyseur = argparse.ArgumentParser(prog="python -m faq_assistant.tts",
                                         description="cache audio des réponses faq et des messages système")
     commande = analyseur.add_mutually_exclusive_group(required=True)
@@ -540,6 +587,11 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(format="%(levelname)s %(message)s")  # avertissements : échecs de la pré-génération
     moteur = EdgeTTS()
     print(f"cache tts : {moteur.cache_dir}")
+    if moteur.cache_initial is None:
+        print("cache initial : désactivé (TTS_CACHE_INITIAL=0)")
+    else:
+        absent = "" if moteur.cache_initial.is_dir() else " (absent)"
+        print(f"cache initial (lecture seule) : {moteur.cache_initial}{absent}")
     if options.pregenerer:
         bilan = moteur.pregenerer()
         print(f"pré-génération : {len(bilan.deja_en_cache)} déjà en cache, {len(bilan.edge)} edge, "
