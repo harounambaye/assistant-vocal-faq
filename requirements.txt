@@ -1,4 +1,6 @@
 faster-whisper>=1.1
+# PyAV 19 a retiré av.open(metadata_errors=...), encore utilisé par faster-whisper 1.2.1
+av>=11,<19
 sentence-transformers>=3.0
 rank-bm25>=0.2.2
 edge-tts>=7.0
