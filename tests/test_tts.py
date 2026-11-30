@@ -32,6 +32,13 @@ def sans_pregeneration_auto(monkeypatch):
     monkeypatch.setenv("TTS_PREGENERATION", "0")
 
 
+@pytest.fixture(autouse=True)
+def sans_cache_initial(monkeypatch):
+    """aucun test ne lit le vrai data/tts_cache, même dans un sous-processus ; les tests du cache
+    initial passent un dossier explicite ou retirent cette variable."""
+    monkeypatch.setenv("TTS_CACHE_INITIAL", "0")
+
+
 @pytest.fixture
 def faux_edge(monkeypatch):
     """remplace edge_tts et aiohttp ; enregistre les appels ; délais, pannes et blocages par phrase."""
@@ -1278,12 +1285,16 @@ class _RechercheFixe:
         return self.match
 
 
+@pytest.mark.parametrize("depuis", ["cache de travail", "cache initial seul"])
 def test_pipeline_reel_hors_ligne_lit_les_30_reponses_et_les_4_messages_depuis_le_cache(faux_edge, en_mp3,
-                                                                                       monkeypatch, tmp_path):
-    EdgeTTS(cache_dir=tmp_path).pregenerer()
+                                                                                       monkeypatch, tmp_path,
+                                                                                       depuis):
+    cache = tmp_path / "pregenere"
+    EdgeTTS(cache_dir=cache).pregenerer()
     sans_aucun_moteur(monkeypatch)
     bloquer_le_reseau(monkeypatch)
-    lecteur = EdgeTTS(cache_dir=tmp_path)
+    lecteur = (EdgeTTS(cache_dir=cache) if depuis == "cache de travail"
+               else EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=cache))
     scenarios = [(_ASRFixe(), _RechercheFixe(Match(source, "?", texte, 0.95)), texte)
                  for source, texte in tts.textes_a_pregenerer()[:30]]
     urgence = "il y a un fil électrique tombé devant chez moi"
@@ -1294,11 +1305,12 @@ def test_pipeline_reel_hors_ligne_lit_les_30_reponses_et_les_4_messages_depuis_l
     for asr, recherche, attendu in scenarios:
         flux = list(Pipeline(asr, recherche, lecteur).run_stream("note.ogg"))
         assert flux[-1][1].text == attendu
-        assert [c for c, _ in flux if c is not None] == [str(tmp_path / f"{cle_edge(p)}.mp3")
+        assert [c for c, _ in flux if c is not None] == [str(cache / f"{cle_edge(p)}.mp3")
                                                          for p in phrases_de(attendu)]
     jamais = Match("Q99", "?", "Réponse jamais pré-générée.", 0.95)  # hors cache : texte seul
     flux = list(Pipeline(_ASRFixe(), _RechercheFixe(jamais), lecteur).run_stream("note.ogg"))
     assert all(c is None for c, _ in flux) and flux[-1][1].text == jamais.answer
+    assert not (tmp_path / "travail").exists()
 
 
 # ---- pré-génération automatique en arrière-plan ----------------------------------
@@ -1470,3 +1482,182 @@ def test_pregeneration_auto_de_bout_en_bout_cache_complet(faux_edge, en_mp3, mon
     moteur._fil_pregeneration.join(30)
     assert not moteur._fil_pregeneration.is_alive()
     assert moteur.verifier_hors_ligne().etat == "complet"
+
+
+# ---- cache initial en lecture seule ----------------------------------------------
+
+def dans_le_cache_initial(dossier, phrases, octets=None):
+    """un mp3 edge par phrase ; contenu reconnaissable par défaut. rend le dossier."""
+    dossier.mkdir(parents=True, exist_ok=True)
+    for phrase in phrases:
+        contenu = f"[initial] {phrase}".encode() if octets is None else octets
+        ecrire(dossier / f"{cle_edge(phrase)}.mp3", contenu)
+    return dossier
+
+
+def test_cache_initial_par_defaut_desactivable_et_argument_explicite(monkeypatch, tmp_path):
+    defaut = ROOT / "data" / "tts_cache"
+    monkeypatch.delenv("TTS_CACHE_INITIAL")
+    assert EdgeTTS().cache_initial == defaut
+    for valeur, attendu in (("0", None), (" 0 ", None), ("1", defaut), ("", defaut)):
+        monkeypatch.setenv("TTS_CACHE_INITIAL", valeur)
+        assert EdgeTTS().cache_initial == attendu
+    monkeypatch.setenv("TTS_CACHE_INITIAL", "0")  # l'argument explicite prime, comme cache_dir
+    assert EdgeTTS(cache_initial=str(tmp_path / "initial")).cache_initial == tmp_path / "initial"
+    assert not (tmp_path / "initial").exists()  # aucun accès disque à la construction
+
+
+def test_phrase_du_cache_initial_servie_sans_moteur_ni_reseau(monkeypatch, tmp_path):
+    initial = dans_le_cache_initial(tmp_path / "initial", ["Bonjour.", "Au revoir."])
+    sans_aucun_moteur(monkeypatch)
+    bloquer_le_reseau(monkeypatch)
+    lus = list(EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=initial).synthesize_stream(
+        "Bonjour. Au revoir."))
+    assert lus == [str(initial / f"{cle_edge(p)}.mp3") for p in ("Bonjour.", "Au revoir.")]
+    assert not (tmp_path / "travail").exists()
+
+
+@pytest.mark.parametrize("travail", [b"[travail] Oui.", b""],
+                         ids=["fichier du cache de travail", "fichier vide"])
+def test_cache_de_travail_prioritaire_sur_le_cache_initial(monkeypatch, tmp_path, travail):
+    initial = dans_le_cache_initial(tmp_path / "initial", ["Oui."])
+    (tmp_path / "travail").mkdir()
+    ecrire(tmp_path / "travail" / f"{cle_edge('Oui.')}.mp3", travail)
+    sans_aucun_moteur(monkeypatch)  # un fichier vide n'est jamais servi : le cache initial prend le relais
+    lus = EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=initial).synthesize_stream("Oui.")
+    assert contenus(lus) == [travail.decode() if travail else "[initial] Oui."]
+
+
+def test_cache_initial_jamais_ecrit_ni_nettoye(faux_edge, en_mp3, tmp_path):
+    phrases = toutes_les_phrases()
+    initial = dans_le_cache_initial(tmp_path / "initial", ["Bonjour.", *phrases[:10]], TRAME_EDGE * 3)
+    vieillir(ecrire(initial / "orphelin.0f.part", b"x"), 3600)  # seul le cache de travail est nettoyé
+    avant = instantane(initial)
+    travail = tmp_path / "travail"
+    moteur = EdgeTTS(cache_dir=travail, cache_initial=initial)
+    assert list(moteur.synthesize_stream("Bonjour. Nouvelle phrase.")) == [
+        str(initial / f"{cle_edge('Bonjour.')}.mp3"), str(travail / f"{cle_edge('Nouvelle phrase.')}.mp3")]
+    bilan = moteur.pregenerer()
+    assert (len(bilan.deja_en_cache), len(bilan.edge), bilan.echecs) == (10, 47, {})
+    verification = moteur.verifier_hors_ligne()
+    assert (verification.etat, verification.edge, verification.edge_initial) == ("complet", 57, 10)
+    assert instantane(initial) == avant
+    ecrites = ["Nouvelle phrase.", *phrases[10:]]
+    assert {f.name for f in travail.iterdir()} == {f"{cle_edge(p)}.mp3" for p in ecrites}
+    assert [a.texte for a in faux_edge.appels] == ecrites
+
+
+def test_cache_initial_absent_comportement_inchange_et_jamais_cree(faux_edge, en_mp3, tmp_path):
+    absent = tmp_path / "initial-absent"
+    moteur = EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=absent)
+    lus = list(moteur.synthesize_stream("Bonjour."))
+    assert lus == [str(tmp_path / "travail" / f"{cle_edge('Bonjour.')}.mp3")]
+    assert len(moteur.pregenerer().edge) == 57
+    bilan = moteur.verifier_hors_ligne()
+    assert (bilan.etat, bilan.edge, bilan.edge_initial) == ("complet", 57, 0) and not absent.exists()
+
+
+def test_tts_cache_initial_0_fichiers_presents_ignores(faux_edge, monkeypatch, tmp_path):
+    initial = dans_le_cache_initial(tmp_path / "initial", ["Bonjour."])
+    monkeypatch.setattr(tts, "DOSSIER_CACHE_INITIAL", initial)
+    monkeypatch.delenv("TTS_CACHE_INITIAL")
+    assert contenus(EdgeTTS(cache_dir=tmp_path / "a").synthesize_stream("Bonjour.")) == ["[initial] Bonjour."]
+    assert faux_edge.appels == []
+    monkeypatch.setenv("TTS_CACHE_INITIAL", "0")  # mesure à froid : edge est réellement appelé
+    assert contenus(EdgeTTS(cache_dir=tmp_path / "b").synthesize_stream("Bonjour.")) == ["Bonjour."]
+    assert len(faux_edge.appels) == 1
+
+
+def test_mp3_gtts_du_cache_initial_jamais_lu(faux_edge, faux_gtts, monkeypatch, tmp_path):
+    initial = tmp_path / "initial"
+    initial.mkdir()
+    ecrire(initial / f"{cle_gtts('Bonjour.')}.mp3", TRAME_GTTS * 3)  # cache initial : edge seulement
+    moteur = EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=initial)
+    monkeypatch.setattr(tts, "textes_a_pregenerer", lambda: [("A", "Bonjour.")])
+    assert moteur.verifier_hors_ligne().etat == "absent"
+    faux_edge.panne_globale = OSError("réseau indisponible")
+    lus = list(moteur.synthesize_stream("Bonjour."))
+    assert lus == [str(tmp_path / "travail" / f"{cle_gtts('Bonjour.')}.mp3")] and len(faux_gtts.appels) == 1
+
+
+def test_apres_la_bascule_gtts_le_cache_initial_edge_n_est_plus_lu(faux_edge, faux_gtts, tmp_path):
+    initial = dans_le_cache_initial(tmp_path / "initial", ["Deux."])
+    faux_edge.pannes["Un."] = OSError("réseau coupé")
+    lus = EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=initial).synthesize_stream("Un. Deux.")
+    assert contenus(lus) == [lu_par_gtts("Un."), lu_par_gtts("Deux.")]  # une seule voix par texte
+
+
+def test_cache_initial_servi_disjoncteur_ouvert_et_reseau_coupe(faux_edge, faux_gtts, monkeypatch, tmp_path,
+                                                                horloge):
+    initial = dans_le_cache_initial(tmp_path / "initial", ["Bonjour."])
+    faux_edge.panne_globale = OSError("hors ligne")
+    faux_gtts.panne_globale = faux_gtts.gTTSError("hors ligne")
+    moteur = EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=initial)
+    moteur._couper_edge()
+    bloquer_le_reseau(monkeypatch)
+    assert contenus(moteur.synthesize_stream("Bonjour.")) == ["[initial] Bonjour."]
+    assert faux_edge.appels == [] and faux_gtts.appels == []
+
+
+def test_fichier_vide_du_cache_initial_jamais_servi(faux_edge, tmp_path):
+    initial = dans_le_cache_initial(tmp_path / "initial", ["Oui."], b"")
+    lus = list(EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=initial).synthesize_stream("Oui."))
+    assert lus == [str(tmp_path / "travail" / f"{cle_edge('Oui.')}.mp3")] and len(faux_edge.appels) == 1
+    assert (initial / f"{cle_edge('Oui.')}.mp3").read_bytes() == b""  # synthèse dans le cache de travail
+
+
+def test_verification_cache_initial_seul_complet_sans_rien_creer(faux_edge, en_mp3, monkeypatch, tmp_path):
+    initial = tmp_path / "initial"
+    EdgeTTS(cache_dir=initial).pregenerer()
+    avant = instantane(initial)
+    sans_aucun_moteur(monkeypatch)
+    bloquer_le_reseau(monkeypatch)
+    bilan = EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=initial).verifier_hors_ligne()
+    assert (bilan.etat, bilan.phrases, bilan.edge, bilan.gtts) == ("complet", 57, 57, 0)
+    assert bilan.edge_initial == 57
+    assert bilan.textes_lisibles == SOURCES and bilan.invalides == {}
+    assert instantane(initial) == avant and not (tmp_path / "travail").exists()
+
+
+@pytest.mark.parametrize(("travail", "initial", "raison", "lisible"), [
+    (None, b"<html>", "aucune trame mp3 valide à l'octet 0", False),
+    (TRAME_EDGE * 3, b"<html>", "aucune trame mp3 valide à l'octet 0", True),
+    (None, b"", "vide", False),
+], ids=["servi", "masque par le cache de travail", "vide"])
+def test_fichier_invalide_du_cache_initial_signale_jamais_modifie(monkeypatch, tmp_path, travail, initial,
+                                                                  raison, lisible):
+    monkeypatch.setattr(tts, "textes_a_pregenerer", lambda: [("A", "Oui.")])
+    dossier = dans_le_cache_initial(tmp_path / "initial", ["Oui."], initial)
+    if travail is not None:
+        (tmp_path / "travail").mkdir()
+        ecrire(tmp_path / "travail" / f"{cle_edge('Oui.')}.mp3", travail)
+    avant = instantane(dossier)
+    bilan = EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=dossier).verifier_hors_ligne()
+    assert bilan.etat == "invalide" and bilan.invalides == {str(dossier / f"{cle_edge('Oui.')}.mp3"): raison}
+    attendu = (["A"], 1, 0) if lisible else ([], 0, 0)  # un fichier invalide n'est jamais compté
+    assert (bilan.textes_lisibles, bilan.edge, bilan.edge_initial) == attendu
+    assert instantane(dossier) == avant
+
+
+def test_pregeneration_phrases_du_cache_initial_deja_en_cache_sans_synthese(faux_edge, en_mp3, tmp_path):
+    initial = tmp_path / "initial"
+    EdgeTTS(cache_dir=initial).pregenerer()
+    appels = len(faux_edge.appels)
+    bilan = EdgeTTS(cache_dir=tmp_path / "travail", cache_initial=initial).pregenerer()
+    assert (len(bilan.deja_en_cache), len(bilan.edge), len(bilan.gtts), bilan.echecs) == (57, 0, 0, {})
+    assert len(faux_edge.appels) == appels and not (tmp_path / "travail").exists()
+
+
+def test_commande_affiche_le_cache_initial(faux_edge, en_mp3, monkeypatch, tmp_path, capsys):
+    initial = tmp_path / "initial"
+    monkeypatch.setattr(tts, "DOSSIER_CACHE_INITIAL", initial)
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path / "travail"))
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 4 and "cache initial : désactivé (TTS_CACHE_INITIAL=0)" in sortie
+    monkeypatch.delenv("TTS_CACHE_INITIAL")
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 4 and f"cache initial (lecture seule) : {initial} (absent)\n" in sortie
+    EdgeTTS(cache_dir=initial, cache_initial=tmp_path / "aucun").pregenerer()
+    code, sortie = commande(["--verifier"], capsys)
+    assert code == 0 and f"cache initial (lecture seule) : {initial}\n" in sortie
+    assert "mp3 edge lus dans le cache initial : 57" in sortie and not (tmp_path / "travail").exists()
